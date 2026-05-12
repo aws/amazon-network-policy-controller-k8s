@@ -400,6 +400,7 @@ func (r *clusterNetworkPolicyEndpointsResolver) convertSingleCNPIngressRuleToNP(
 		},
 		Spec: networking.NetworkPolicySpec{
 			PodSelector: subjectPodSelector,
+			PolicyTypes: []networking.PolicyType{networking.PolicyTypeIngress},
 			Ingress:     []networking.NetworkPolicyIngressRule{ingressRule},
 		},
 	}
@@ -462,7 +463,8 @@ func (r *clusterNetworkPolicyEndpointsResolver) convertSingleCNPEgressRuleToNP(c
 			Namespace: namespace,
 		},
 		Spec: networking.NetworkPolicySpec{
-			Egress: []networking.NetworkPolicyEgressRule{egressRule},
+			PolicyTypes: []networking.PolicyType{networking.PolicyTypeEgress},
+			Egress:      []networking.NetworkPolicyEgressRule{egressRule},
 		},
 	}
 }
