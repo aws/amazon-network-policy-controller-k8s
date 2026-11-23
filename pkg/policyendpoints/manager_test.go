@@ -1365,6 +1365,17 @@ func (m *mockCNPEndpointsResolver) ResolveClusterNetworkPolicy(ctx context.Conte
 	return m.ingressRules, m.egressRules, m.podEndpoints, nil
 }
 
+// One ungrouped group, which is what a policy whose subject pods agree resolves to.
+func (m *mockCNPEndpointsResolver) ResolveClusterNetworkPolicyGroups(ctx context.Context,
+	cnp *policyinfo.ClusterNetworkPolicy) ([]resolvers.ClusterIngressGroup, []policyinfo.ClusterEndpointInfo,
+	[]policyinfo.ClusterEndpointInfo, error) {
+	ingress, egress, podEndpoints, err := m.ResolveClusterNetworkPolicy(ctx, cnp)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return []resolvers.ClusterIngressGroup{{Ingress: ingress, PodEndpoints: podEndpoints}}, nil, egress, nil
+}
+
 func Test_setLastChangeTriggerTime(t *testing.T) {
 	t.Run("sets annotation on PE with nil annotations", func(t *testing.T) {
 		pe := &policyinfo.PolicyEndpoint{}
@@ -1740,7 +1751,8 @@ func TestComputeClusterPolicyEndpoints_AllPortsRuleIsNotNarrowed(t *testing.T) {
 			Ports: []policyinfo.Port{{Protocol: &protocolTCP, Port: &port80}}},
 	}
 
-	created, _, _, err := m.computeClusterPolicyEndpoints(cnp, nil, ingress, nil, nil)
+	created, _, _, err := m.computeClusterPolicyEndpoints(cnp, nil,
+		[]resolvers.ClusterIngressGroup{{Ingress: ingress}}, nil, nil)
 	assert.NoError(t, err)
 	assert.Len(t, created, 1)
 	assert.Len(t, created[0].Spec.Ingress, 1)
@@ -1797,7 +1809,8 @@ func TestComputeClusterPolicyEndpoints_DomainRuleWithOnlyNamedPorts(t *testing.T
 			ingress, egress, pods, err := cnpResolver.ResolveClusterNetworkPolicy(context.Background(), cnp)
 			assert.NoError(t, err)
 
-			created, _, _, err := m.computeClusterPolicyEndpoints(cnp, nil, ingress, egress, pods)
+			created, _, _, err := m.computeClusterPolicyEndpoints(cnp, nil,
+				[]resolvers.ClusterIngressGroup{{Ingress: ingress, PodEndpoints: pods}}, nil, egress)
 			assert.NoError(t, err)
 			assert.Len(t, created, 1)
 			var domainEntries []policyinfo.ClusterEndpointInfo
@@ -1851,7 +1864,7 @@ func TestComputeClusterPolicyEndpoints_WidensANarrowedStoredCPE(t *testing.T) {
 	}
 
 	created, updated, deleted, err := m.computeClusterPolicyEndpoints(allPortsDenyCNP, []policyinfo.ClusterPolicyEndpoint{stored},
-		allPortsDenyRules(), nil, nil)
+		[]resolvers.ClusterIngressGroup{{Ingress: allPortsDenyRules()}}, nil, nil)
 	assert.NoError(t, err)
 	assert.Empty(t, created)
 	assert.Empty(t, deleted)
@@ -1877,7 +1890,8 @@ func TestComputeClusterPolicyEndpoints_AllPortsRuleIsStable(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &policyEndpointsManager{endpointChunkSize: tc.chunkSize, logger: zap.New()}
-			created, _, _, err := m.computeClusterPolicyEndpoints(allPortsDenyCNP, nil, allPortsDenyRules(), nil, nil)
+			created, _, _, err := m.computeClusterPolicyEndpoints(allPortsDenyCNP, nil,
+				[]resolvers.ClusterIngressGroup{{Ingress: allPortsDenyRules()}}, nil, nil)
 			assert.NoError(t, err)
 			if !assert.Len(t, created, tc.wantCPEs) {
 				return
@@ -1904,7 +1918,8 @@ func TestComputeClusterPolicyEndpoints_AllPortsRuleIsStable(t *testing.T) {
 			assert.Equal(t, tc.wantCPEs, entries, "one entry per CPE after the merge")
 			assert.Equal(t, 1, allPorts, "exactly one entry must keep every port")
 
-			created, updated, deleted, err := m.computeClusterPolicyEndpoints(allPortsDenyCNP, existing, allPortsDenyRules(), nil, nil)
+			created, updated, deleted, err := m.computeClusterPolicyEndpoints(allPortsDenyCNP, existing,
+				[]resolvers.ClusterIngressGroup{{Ingress: allPortsDenyRules()}}, nil, nil)
 			assert.NoError(t, err)
 			assert.Empty(t, created)
 			assert.Empty(t, deleted)
@@ -1914,4 +1929,56 @@ func TestComputeClusterPolicyEndpoints_AllPortsRuleIsStable(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A split ClusterNetworkPolicy keeps each group's rules in that group's object and carries the
+// rules that do not vary by pod once, in the ungrouped object the agent applies to every pod.
+func Test_policyEndpointsManager_computeClusterPolicyEndpoints_perGroup(t *testing.T) {
+	m := &policyEndpointsManager{endpointChunkSize: 100, logger: logr.Discard()}
+	cnp := &policyinfo.ClusterNetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "cnp"},
+		Spec: policyinfo.ClusterNetworkPolicySpec{
+			Tier:     policyinfo.AdminTier,
+			Priority: 10,
+		},
+	}
+	ingress := func(cidr string, action policyinfo.ClusterNetworkPolicyRuleAction) []policyinfo.ClusterEndpointInfo {
+		return []policyinfo.ClusterEndpointInfo{{CIDR: policyinfo.NetworkAddress(cidr), Action: action}}
+	}
+	groups := []resolvers.ClusterIngressGroup{
+		{Key: "g1", Ingress: ingress("1.1.1.1/32", policyinfo.ClusterNetworkPolicyRuleActionAccept),
+			PodEndpoints: []policyinfo.PodEndpoint{{Namespace: "ns1", Name: "a"}}},
+		{Key: "g2", Ingress: ingress("2.2.2.2/32", policyinfo.ClusterNetworkPolicyRuleActionAccept),
+			PodEndpoints: []policyinfo.PodEndpoint{{Namespace: "ns2", Name: "b"}}},
+	}
+
+	createList, _, _, err := m.computeClusterPolicyEndpoints(cnp, nil, groups,
+		ingress("9.9.9.9/32", policyinfo.ClusterNetworkPolicyRuleActionDeny),
+		ingress("8.8.8.8/32", policyinfo.ClusterNetworkPolicyRuleActionAccept))
+	assert.NoError(t, err)
+
+	byGroup := map[string][]string{}
+	podsByGroup := map[string][]string{}
+	for _, cpe := range createList {
+		assert.Equal(t, policyinfo.AdminTier, cpe.Spec.Tier)
+		assert.Equal(t, int32(10), cpe.Spec.Priority)
+		for _, in := range cpe.Spec.Ingress {
+			byGroup[cpe.Spec.TargetGroup] = append(byGroup[cpe.Spec.TargetGroup], string(in.Action)+":"+string(in.CIDR))
+		}
+		for _, eg := range cpe.Spec.Egress {
+			byGroup[cpe.Spec.TargetGroup] = append(byGroup[cpe.Spec.TargetGroup], "egress/"+string(eg.CIDR))
+		}
+		for _, pe := range cpe.Spec.PodSelectorEndpoints {
+			podsByGroup[cpe.Spec.TargetGroup] = append(podsByGroup[cpe.Spec.TargetGroup], pe.Namespace+"/"+pe.Name)
+		}
+	}
+	assert.Equal(t, map[string][]string{
+		"g1": {"Accept:1.1.1.1/32"},
+		"g2": {"Accept:2.2.2.2/32"},
+		"":   {"Deny:9.9.9.9/32", "egress/8.8.8.8/32"},
+	}, byGroup, "the shared ingress and the egress belong to the ungrouped object alone")
+	assert.Equal(t, map[string][]string{
+		"g1": {"ns1/a"},
+		"g2": {"ns2/b"},
+	}, podsByGroup, "each group lists only its own pods, and the ungrouped object lists none")
 }
