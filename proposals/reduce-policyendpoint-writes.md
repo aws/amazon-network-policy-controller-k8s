@@ -126,9 +126,10 @@ Rules that go with this order:
   written for the other.
 - New objects are still created only when every candidate is full, as on `main`.
 - A pass with nothing to place returns early.
-- Updates keep `main`'s order: refilled emptied objects come before objects that kept some
-  endpoints. `Reconcile` writes them one at a time. So an entry the packer moves from a shrinking
-  object into a refilled one is written to its new place before it leaves the old one.
+- Updates go in a fixed order: refilled emptied objects, then objects that kept some endpoints,
+  each by name. Refilled objects came first on `main` too. `Reconcile` writes them one at a time.
+  So an entry the packer moves from a shrinking object into a refilled one is written to its new
+  place before it leaves the old one.
 
 Each pass is greedy, so the passes together can touch more objects than needed.
 - Example: two untouched PEs. A has room for two entries and no pod endpoints. B has room for one
@@ -297,7 +298,8 @@ The `baseline` scenario is bound by the 20 QPS limit, so this is a smoke test.
 
 - **Write-count tests** (`write_amplification_test.go`) run repeated reconciles against an in-memory
   store. The store returns objects in a new order each time, and named ports come shuffled.
-  - 10 of the 12 tests fail on `main`.
+  - All 11 tests fail on `main`. Tests whose result could come from list order run over several
+    store orders.
   - Most also check that the stored objects carry exactly the desired peers and pods.
   - They cover:
     - no-op reconciles with reordered named ports (NP, ANP, CNP);
@@ -306,18 +308,17 @@ The `baseline` scenario is bound by the 20 QPS limit, so this is a smoke test.
     - refilling emptied objects;
     - a pod that is both selected and a peer;
     - the carry across passes;
-    - regrouping;
-    - keeping emptied objects by what they hold.
+    - regrouping.
 - **Unit tests** cover:
   - the order-insensitive keys;
   - the sorted `dedupPorts`;
   - allocation counts;
-  - an empty pass.
+  - an empty pass;
+  - the order of updates.
 - **Fuzzing.** `FuzzGetEndpointInfoKeyMatchesFmt` checks the key encoder against a plain `fmt`
   version.
 - **Reproducing the results.** `TestWriteSimulation` and the benchmarks reproduce the results.
   - For `main`'s numbers, copy them and `write_amplification_test.go` onto `main`.
-  - The twelve-port rows need two extra cases in `BenchmarkComputePolicyEndpoints_NoOp`.
 
 ## Out of scope
 
