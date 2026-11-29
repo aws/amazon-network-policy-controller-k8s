@@ -353,10 +353,14 @@ The `baseline` scenario is bound by the 20 QPS limit, so this is a smoke test.
 
 ## Bugs found, to fix separately
 
-- `combineClusterRulesEndpoints` narrows an all-ports entry merged with a specific-port one, and
-  `portsToString` ignores the end of a range. #304 fixes both, and #301 needs it first.
-- A CNP egress rule to a domain that lists only named ports resolves to an entry with no ports. That
-  entry matches every port.
+#304 fixes three CNP bugs, and #301 needs it first:
+- `combineClusterRulesEndpoints` narrows an all-ports entry merged with a specific-port one.
+- `portsToString` ignores the end of a range.
+- An egress rule to a domain that lists only named ports resolves to an entry with no ports, which
+  matches every port. #304's merge fix would otherwise make that visible whenever the entry shares
+  a CPE with a numeric rule for the same domain.
+
+These remain:
 - `Cleanup` and `CleanupANP` list PEs by a label they never carry, so they delete nothing.
   Owner-reference garbage collection deletes the objects instead.
 - `RuntimeConfig.SyncPeriod` is never passed to the manager, so the resync interval cannot be
