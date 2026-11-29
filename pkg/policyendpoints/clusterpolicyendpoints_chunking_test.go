@@ -268,6 +268,13 @@ func Test_policyEndpointsManager_getClusterEndpointInfoKey(t *testing.T) {
 			info2:       policyinfo.ClusterEndpointInfo{CIDR: "10.0.0.0/8", Action: "Deny"},
 			shouldMatch: false,
 		},
+		{
+			// The merge stores every port as an empty list, and the API server reads it back as nil.
+			name:        "nil and empty ports should have same key",
+			info1:       policyinfo.ClusterEndpointInfo{CIDR: "10.0.0.0/8", Action: "Deny"},
+			info2:       policyinfo.ClusterEndpointInfo{CIDR: "10.0.0.0/8", Action: "Deny", Ports: []policyinfo.Port{}},
+			shouldMatch: true,
+		},
 	}
 
 	for _, tt := range tests {

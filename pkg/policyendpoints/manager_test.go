@@ -2,6 +2,7 @@ package policyendpoints
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 
 	policyinfo "github.com/aws/amazon-network-policy-controller-k8s/api/v1alpha1"
 	mock_client "github.com/aws/amazon-network-policy-controller-k8s/mocks/controller-runtime/client"
+	policyequality "github.com/aws/amazon-network-policy-controller-k8s/pkg/equality"
 	"github.com/aws/amazon-network-policy-controller-k8s/pkg/resolvers"
 )
 
@@ -1626,6 +1628,31 @@ func Test_combineClusterRulesEndpoints(t *testing.T) {
 			endpoints: []policyinfo.ClusterEndpointInfo{},
 			expected:  nil,
 		},
+		{
+			// An all-ports Deny must not widen an Accept for the same peer, or narrow it.
+			name: "all ports does not absorb the ports of another action",
+			endpoints: []policyinfo.ClusterEndpointInfo{
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionAccept,
+					Ports: []policyinfo.Port{{Protocol: &protocol, Port: &port80}}},
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny},
+			},
+			expected: []policyinfo.ClusterEndpointInfo{
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionAccept,
+					Ports: []policyinfo.Port{{Protocol: &protocol, Port: &port80}}},
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny},
+			},
+		},
+		{
+			name: "all ports absorbs specific ports for Pass",
+			endpoints: []policyinfo.ClusterEndpointInfo{
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionPass,
+					Ports: []policyinfo.Port{{Protocol: &protocol, Port: &port80}}},
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionPass},
+			},
+			expected: []policyinfo.ClusterEndpointInfo{
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionPass, Ports: []policyinfo.Port{}},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1788,6 +1815,103 @@ func TestComputeClusterPolicyEndpoints_DomainRuleWithOnlyNamedPorts(t *testing.T
 				gotPorts = append(gotPorts, *port.Port)
 			}
 			assert.Equal(t, tc.wantPorts, gotPorts)
+		})
+	}
+}
+
+// allPortsDenyRules is what the resolver produces for two Deny rules for one peer, one with port 80
+// and one with no ports.
+func allPortsDenyRules() []policyinfo.ClusterEndpointInfo {
+	protocolTCP := corev1.ProtocolTCP
+	port80 := int32(80)
+	return []policyinfo.ClusterEndpointInfo{
+		{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny,
+			Ports: []policyinfo.Port{{Protocol: &protocolTCP, Port: &port80}}},
+		{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny},
+	}
+}
+
+var allPortsDenyCNP = &policyinfo.ClusterNetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "cnp"},
+	Spec: policyinfo.ClusterNetworkPolicySpec{Tier: "Admin", Priority: 10}}
+
+// A CPE that an older build stored with the narrowed entry is widened on the next reconcile. The
+// stored entry matches the port-80 rule, so it is kept, and the all-ports rule is packed into the
+// same CPE, where the merge must absorb the port.
+func TestComputeClusterPolicyEndpoints_WidensANarrowedStoredCPE(t *testing.T) {
+	m := &policyEndpointsManager{endpointChunkSize: 200, logger: zap.New()}
+	protocolTCP := corev1.ProtocolTCP
+	port80 := int32(80)
+	stored := policyinfo.ClusterPolicyEndpoint{
+		ObjectMeta: metav1.ObjectMeta{Name: "cnp-abc"},
+		Spec: policyinfo.ClusterPolicyEndpointSpec{
+			PolicyRef: policyinfo.ClusterPolicyReference{Name: "cnp"}, Tier: "Admin", Priority: 10,
+			Ingress: []policyinfo.ClusterEndpointInfo{{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny,
+				Ports: []policyinfo.Port{{Protocol: &protocolTCP, Port: &port80}}}},
+		},
+	}
+
+	created, updated, deleted, err := m.computeClusterPolicyEndpoints(allPortsDenyCNP, []policyinfo.ClusterPolicyEndpoint{stored},
+		allPortsDenyRules(), nil, nil)
+	assert.NoError(t, err)
+	assert.Empty(t, created)
+	assert.Empty(t, deleted)
+	if assert.Len(t, updated, 1) {
+		assert.Equal(t, "cnp-abc", updated[0].Name)
+		if assert.Len(t, updated[0].Spec.Ingress, 1) {
+			assert.Empty(t, updated[0].Spec.Ingress[0].Ports, "the peer must be denied on every port")
+		}
+	}
+}
+
+// Once stored, an all-ports entry merged from two rules must not be rewritten on the next reconcile,
+// whether both rules share a CPE or each has its own. The stored copy is read back as the API server
+// returns it, with an empty port list as nil.
+func TestComputeClusterPolicyEndpoints_AllPortsRuleIsStable(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		chunkSize int
+		wantCPEs  int
+	}{
+		{"both rules in one CPE", 200, 1},
+		{"each rule in its own CPE", 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &policyEndpointsManager{endpointChunkSize: tc.chunkSize, logger: zap.New()}
+			created, _, _, err := m.computeClusterPolicyEndpoints(allPortsDenyCNP, nil, allPortsDenyRules(), nil, nil)
+			assert.NoError(t, err)
+			if !assert.Len(t, created, tc.wantCPEs) {
+				return
+			}
+
+			// Creates use GenerateName, so name them as the API server would, and read back an empty
+			// port list as nil.
+			stored := map[string]policyinfo.ClusterPolicyEndpoint{}
+			var existing []policyinfo.ClusterPolicyEndpoint
+			var allPorts, entries int
+			for i, cpe := range created {
+				cpe = *cpe.DeepCopy()
+				cpe.Name = fmt.Sprintf("cnp-%d", i)
+				for j := range cpe.Spec.Ingress {
+					entries++
+					if len(cpe.Spec.Ingress[j].Ports) == 0 {
+						allPorts++
+						cpe.Spec.Ingress[j].Ports = nil
+					}
+				}
+				stored[cpe.Name] = cpe
+				existing = append(existing, cpe)
+			}
+			assert.Equal(t, tc.wantCPEs, entries, "one entry per CPE after the merge")
+			assert.Equal(t, 1, allPorts, "exactly one entry must keep every port")
+
+			created, updated, deleted, err := m.computeClusterPolicyEndpoints(allPortsDenyCNP, existing, allPortsDenyRules(), nil, nil)
+			assert.NoError(t, err)
+			assert.Empty(t, created)
+			assert.Empty(t, deleted)
+			for _, cpe := range updated {
+				assert.True(t, policyequality.EqualClusterPolicyEndpointSpec(stored[cpe.Name].Spec, cpe.Spec),
+					"%s must not be rewritten: stored %+v, computed %+v", cpe.Name, stored[cpe.Name].Spec.Ingress, cpe.Spec.Ingress)
+			}
 		})
 	}
 }
