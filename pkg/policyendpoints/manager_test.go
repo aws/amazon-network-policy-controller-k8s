@@ -13,7 +13,9 @@ import (
 	networking "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	policyinfo "github.com/aws/amazon-network-policy-controller-k8s/api/v1alpha1"
@@ -1716,4 +1718,76 @@ func TestComputeClusterPolicyEndpoints_AllPortsRuleIsNotNarrowed(t *testing.T) {
 	assert.Len(t, created, 1)
 	assert.Len(t, created[0].Spec.Ingress, 1)
 	assert.Empty(t, created[0].Spec.Ingress[0].Ports, "the peer must be denied on every port")
+}
+
+// A domain egress rule that lists ports, none of which convert, must not become an every-port entry.
+// Named ports cannot be resolved for a domain. When such an entry shares a CPE with a numeric-port
+// rule for the same domain, the merge keeps every port, so the domain would be open on all of them.
+// A rule that omits ports still means every port. Both cases run through resolution and packing.
+func TestComputeClusterPolicyEndpoints_DomainRuleWithOnlyNamedPorts(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = policyinfo.AddToScheme(scheme)
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-alpha", Labels: map[string]string{"team": "alpha"}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "team-alpha", Labels: map[string]string{"app": "web"}},
+			Status: corev1.PodStatus{PodIP: "10.0.1.1"}},
+	).Build()
+	cnpResolver := resolvers.NewClusterNetworkPolicyEndpointsResolver(k8sClient, logr.Discard())
+	m := &policyEndpointsManager{endpointChunkSize: 200, logger: zap.New()}
+
+	namedPort := "https"
+	named := []policyinfo.ClusterNetworkPolicyPort{{NamedPort: &namedPort}}
+	numeric := []policyinfo.ClusterNetworkPolicyPort{{PortNumber: &policyinfo.CNPPort{Protocol: corev1.ProtocolTCP, Port: 443}}}
+	domainRule := func(ports *[]policyinfo.ClusterNetworkPolicyPort) policyinfo.ClusterNetworkPolicyEgressRule {
+		return policyinfo.ClusterNetworkPolicyEgressRule{
+			Action: policyinfo.ClusterNetworkPolicyRuleActionAccept,
+			To:     []policyinfo.ClusterNetworkPolicyEgressPeer{{DomainNames: []policyinfo.DomainName{"example.com"}}},
+			Ports:  ports,
+		}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		first     *[]policyinfo.ClusterNetworkPolicyPort
+		wantPorts []int32 // nil means every port
+	}{
+		{"named ports only, plus a numeric rule", &named, []int32{443}},
+		{"ports omitted, plus a numeric rule", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cnp := &policyinfo.ClusterNetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "cnp"},
+				Spec: policyinfo.ClusterNetworkPolicySpec{
+					Tier: "Admin", Priority: 10,
+					Subject: policyinfo.ClusterNetworkPolicySubject{Pods: &policyinfo.NamespacedPod{
+						NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"team": "alpha"}},
+						PodSelector:       metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+					}},
+					Egress: []policyinfo.ClusterNetworkPolicyEgressRule{domainRule(tc.first), domainRule(&numeric)},
+				},
+			}
+			ingress, egress, pods, err := cnpResolver.ResolveClusterNetworkPolicy(context.Background(), cnp)
+			assert.NoError(t, err)
+
+			created, _, _, err := m.computeClusterPolicyEndpoints(cnp, nil, ingress, egress, pods)
+			assert.NoError(t, err)
+			assert.Len(t, created, 1)
+			var domainEntries []policyinfo.ClusterEndpointInfo
+			for _, entry := range created[0].Spec.Egress {
+				if entry.DomainName == "example.com" {
+					domainEntries = append(domainEntries, entry)
+				}
+			}
+			assert.Len(t, domainEntries, 1)
+			if len(domainEntries) != 1 {
+				return
+			}
+			var gotPorts []int32
+			for _, port := range domainEntries[0].Ports {
+				gotPorts = append(gotPorts, *port.Port)
+			}
+			assert.Equal(t, tc.wantPorts, gotPorts)
+		})
+	}
 }

@@ -300,6 +300,17 @@ func (r *clusterNetworkPolicyEndpointsResolver) resolveCNPEgressRules(ctx contex
 
 		// DomainNames are not part of the upstream NetworkPolicy schema, so
 		// baseResolver.Resolve cannot handle them; emit them directly.
+		// Named ports cannot be resolved for a domain, as for a CIDR. A rule that
+		// lists ports but has none left after conversion is skipped, because an
+		// entry with no ports would match every port. A rule that omits ports
+		// still matches every port.
+		domainPorts := r.convertCNPPortsToEndpointPorts(rule.Ports)
+		if rule.Ports != nil && len(*rule.Ports) != 0 && len(domainPorts) == 0 {
+			if ruleHasDomainNames(rule) {
+				r.logger.Info("Couldn't resolve ports for domain names, skipping them", "policy", cnp.Name, "rule", rule.Name)
+			}
+			continue
+		}
 		for _, peer := range rule.To {
 			for _, domain := range peer.DomainNames {
 				if rule.Action == policyinfo.ClusterNetworkPolicyRuleActionAccept ||
@@ -307,7 +318,7 @@ func (r *clusterNetworkPolicyEndpointsResolver) resolveCNPEgressRules(ctx contex
 					endpointInfos = append(endpointInfos, policyinfo.ClusterEndpointInfo{
 						DomainName: domain,
 						Action:     rule.Action,
-						Ports:      r.convertCNPPortsToEndpointPorts(rule.Ports),
+						Ports:      domainPorts,
 					})
 				}
 				// Ignore Deny action for domainNames as it's not supported
@@ -323,6 +334,16 @@ func (r *clusterNetworkPolicyEndpointsResolver) resolveCNPEgressRules(ctx contex
 func egressRuleHasResolvablePeer(rule policyinfo.ClusterNetworkPolicyEgressRule) bool {
 	for _, peer := range rule.To {
 		if len(peer.Networks) > 0 || peer.Namespaces != nil || peer.Pods != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// ruleHasDomainNames reports whether an egress rule has at least one domain name peer.
+func ruleHasDomainNames(rule policyinfo.ClusterNetworkPolicyEgressRule) bool {
+	for _, peer := range rule.To {
+		if len(peer.DomainNames) > 0 {
 			return true
 		}
 	}
