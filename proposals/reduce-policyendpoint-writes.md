@@ -65,9 +65,10 @@ No-op reconciles are common:
 
 1. **No-op reconciles write nothing.** The exception is re-merged entries, which can write for a few
    reconciles after a change.
-2. **A reconcile that changes endpoints writes only what it needs.** It writes the objects that lost
-   an endpoint. Beyond those, it writes as few objects as can hold the additions. There are two
-   exceptions:
+2. **A reconcile that changes endpoints touches few new objects.** It writes the objects that lost
+   an endpoint. Beyond those, each pass touches as few new objects as can hold its additions, given
+   where earlier passes put theirs. This is a per-pass heuristic, not a global minimum; see
+   "Changes". There are also two exceptions:
    - Objects are still created only when every existing one is full; see "Alternatives considered".
    - Re-merged entries cost extra writes under steady churn.
 3. **What nodes enforce is unchanged, with #304 applied.** Object sizes are unchanged too.
@@ -126,6 +127,13 @@ Rules that go with this order:
 - New objects are still created only when every candidate is full, as on `main`.
 - A pass with nothing to place returns early.
 
+Each pass is greedy, so the passes together can touch more objects than needed.
+- Example: two untouched PEs. A has room for two entries and no pod endpoints. B has room for one
+  of each.
+- A new pod is both selected and a peer. The ingress pass puts its entry in A, which has more room,
+  and the pod pass must then use B. B alone could hold both.
+- Avoiding this needs a global packing optimizer. The measured savings do not need one.
+
 The same order applies to PEs and CPEs. ANP now packs through the NetworkPolicy code, instead of a
 copy of it.
 
@@ -148,11 +156,15 @@ A follow-up can fix this; see "Follow-ups".
 ## Risks and compatibility
 
 - **Enforcement.** The node agent unions every PE of a policy, so placement does not change what NP
-  or ANP enforce. CNP depends on #304:
-  - On `main`, `combineClusterRulesEndpoints` narrows an all-ports entry when it merges with a
-    specific-port one.
-  - Random placement made that narrowing come and go. This change could make it persist.
-  - #304 fixes the merge, and #301 depends on it.
+  or ANP enforce. CNP depends on #304, which fixes two bugs that this change would make worse:
+  - **Merge.** On `main`, `combineClusterRulesEndpoints` narrows an all-ports entry when it merges
+    with a specific-port one. Random placement made that narrowing come and go. This change could
+    make it persist.
+  - **Deduplication.** The resolver drops a rule whose peer, action and port key match an earlier
+    rule's, and the key ignored the end of a range. With ranges alone, two ranges that start at the
+    same port always collided, and the second was dropped. If both rules also had a named port, it
+    depended on `dedupPorts`' order. Sorting the ports makes it happen every time.
+  - #301 depends on #304.
 - **Brief gaps.** Objects are written one at a time. So a node can briefly miss an entry that moves
   between objects. This also happens on `main`, and this change moves entries less often.
 - **Upgrade and rollback.** There is no CRD change, and keys are in memory only. So an upgrade
@@ -332,16 +344,19 @@ The `baseline` scenario is bound by the 20 QPS limit, so this is a smoke test.
   - In a prototype, twelve-port no-op reconciles came within about 15% of `main`. Until the stored
     lists were rewritten, they ran about 50% above it.
 - **Write objects that gain entries before those that only lose them.** Watch events arrive in
-  order, so this closes the brief gap described in "Risks".
+  order. So this closes the brief gap described in "Risks" for a one-way move, where the
+  destination can be written first.
+  - It cannot close a swap. Take A, which loses X and gains Y, and B, which loses Y and gains X.
+    Whichever is written first briefly removes one of the two entries.
+  - Covering swaps needs an intermediate write that keeps both old entries until both destinations
+    have them.
 
 ## Bugs found, to fix separately
 
-- `combineClusterRulesEndpoints` narrows an all-ports entry merged with a specific-port one. #304
-  fixes it, and #301 needs it first.
+- `combineClusterRulesEndpoints` narrows an all-ports entry merged with a specific-port one, and
+  `portsToString` ignores the end of a range. #304 fixes both, and #301 needs it first.
 - A CNP egress rule to a domain that lists only named ports resolves to an entry with no ports. That
   entry matches every port.
-- `portsToString` ignores `EndPort`. So a port and a range that starts at it deduplicate to whichever
-  comes first.
 - `Cleanup` and `CleanupANP` list PEs by a label they never carry, so they delete nothing.
   Owner-reference garbage collection deletes the objects instead.
 - `RuntimeConfig.SyncPeriod` is never passed to the manager, so the resync interval cannot be
