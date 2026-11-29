@@ -108,6 +108,11 @@ func (r *clusterNetworkPolicyEndpointsResolver) portsToString(ports []policyinfo
 		if port.Port != nil {
 			portNum = fmt.Sprintf("%d", *port.Port)
 		}
+		// A range is a different rule from a port or a range with the same start, so the end is
+		// part of the key.
+		if port.EndPort != nil {
+			portNum = fmt.Sprintf("%s-%d", portNum, *port.EndPort)
+		}
 		portStrs = append(portStrs, fmt.Sprintf("%s:%s", protocol, portNum))
 	}
 	return strings.Join(portStrs, ",")

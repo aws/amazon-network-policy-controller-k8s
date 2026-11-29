@@ -87,6 +87,14 @@ func TestClusterNetworkPolicyEndpointsResolver_mergeClusterEndpointInfo(t *testi
 			},
 			expected: 2,
 		},
+		{
+			name: "ranges that start at the same port should not merge",
+			input: []policyinfo.ClusterEndpointInfo{
+				{CIDR: "10.0.0.0/8", Action: policyinfo.ClusterNetworkPolicyRuleActionAccept, Ports: []policyinfo.Port{{Protocol: &tcpProtocol, Port: &port80, EndPort: &port443}}},
+				{CIDR: "10.0.0.0/8", Action: policyinfo.ClusterNetworkPolicyRuleActionAccept, Ports: []policyinfo.Port{{Protocol: &tcpProtocol, Port: &port80}}},
+			},
+			expected: 2,
+		},
 	}
 
 	for _, tt := range tests {
@@ -123,6 +131,11 @@ func TestClusterNetworkPolicyEndpointsResolver_portsToString(t *testing.T) {
 			name:     "multiple ports",
 			ports:    []policyinfo.Port{{Protocol: &tcpProtocol, Port: &port80}, {Protocol: &tcpProtocol, Port: &port443}},
 			expected: "TCP:80,TCP:443",
+		},
+		{
+			name:     "port range",
+			ports:    []policyinfo.Port{{Protocol: &tcpProtocol, Port: &port80, EndPort: &port443}},
+			expected: "TCP:80-443",
 		},
 	}
 
@@ -1671,5 +1684,87 @@ func TestResolveCNPIngressRules_NamedPortRespectsSubjectPodSelector(t *testing.T
 	assert.Len(t, result[0].Ports, 1, "named-port resolution should not leak non-subject pod's port")
 	if len(result[0].Ports) > 0 && result[0].Ports[0].Port != nil {
 		assert.Equal(t, int32(8080), *result[0].Ports[0].Port)
+	}
+}
+
+// Two rules for the same peer and action whose ranges start at the same port are different rules.
+// mergeClusterEndpointInfo keeps the first entry for each key, so a key that ignores the end of a
+// range drops the wider range when the narrower rule comes first.
+func TestResolveCNPIngressRules_KeepsRangesThatStartAtTheSamePort(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = networking.AddToScheme(scheme)
+	_ = policyinfo.AddToScheme(scheme)
+
+	webPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "team-alpha", Labels: map[string]string{"app": "web"}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name:  "web",
+			Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8080, Protocol: corev1.ProtocolTCP}},
+		}}},
+		Status: corev1.PodStatus{PodIP: "10.0.1.1"},
+	}
+	clientPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "client-1", Namespace: "client-ns", Labels: map[string]string{"app": "client"}},
+		Status:     corev1.PodStatus{PodIP: "10.0.2.1"},
+	}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-alpha", Labels: map[string]string{"team": "alpha"}}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "client-ns", Labels: map[string]string{"role": "client"}}},
+		webPod, clientPod).Build()
+	resolver := &clusterNetworkPolicyEndpointsResolver{
+		k8sClient:    fakeClient,
+		baseResolver: NewEndpointsResolver(fakeClient, logr.Discard()),
+		logger:       logr.Discard(),
+	}
+
+	namedPort := "http"
+	rangePort := func(end int32) policyinfo.ClusterNetworkPolicyPort {
+		return policyinfo.ClusterNetworkPolicyPort{PortRange: &policyinfo.CNPPortRange{Protocol: corev1.ProtocolTCP, Start: 8000, End: end}}
+	}
+	rule := func(ports ...policyinfo.ClusterNetworkPolicyPort) policyinfo.ClusterNetworkPolicyIngressRule {
+		return policyinfo.ClusterNetworkPolicyIngressRule{
+			Action: policyinfo.ClusterNetworkPolicyRuleActionAccept,
+			From:   []policyinfo.ClusterNetworkPolicyIngressPeer{{Namespaces: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "client"}}}},
+			Ports:  &ports,
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		rules []policyinfo.ClusterNetworkPolicyIngressRule
+	}{
+		{"ranges only", []policyinfo.ClusterNetworkPolicyIngressRule{rule(rangePort(8100)), rule(rangePort(9000))}},
+		{"ranges with a named port", []policyinfo.ClusterNetworkPolicyIngressRule{
+			rule(policyinfo.ClusterNetworkPolicyPort{NamedPort: &namedPort}, rangePort(8100)),
+			rule(policyinfo.ClusterNetworkPolicyPort{NamedPort: &namedPort}, rangePort(9000)),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cnp := &policyinfo.ClusterNetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "ranges"},
+				Spec: policyinfo.ClusterNetworkPolicySpec{
+					Subject: policyinfo.ClusterNetworkPolicySubject{Pods: &policyinfo.NamespacedPod{
+						NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"team": "alpha"}},
+						PodSelector:       metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+					}},
+					Ingress: tc.rules,
+				},
+			}
+
+			result, err := resolver.resolveCNPIngressRules(context.Background(), cnp)
+			assert.NoError(t, err)
+
+			var ends []int32
+			for _, entry := range result {
+				assert.Equal(t, policyinfo.NetworkAddress("10.0.2.1"), entry.CIDR)
+				for _, port := range entry.Ports {
+					if port.EndPort != nil {
+						ends = append(ends, *port.EndPort)
+					}
+				}
+			}
+			assert.ElementsMatch(t, []int32{8100, 9000}, ends, "both ranges must survive deduplication")
+		})
 	}
 }
