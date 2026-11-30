@@ -602,3 +602,96 @@ func TestWrites_AdditionsInTheirOwnReconcileWriteOneObject(t *testing.T) {
 		assert.Len(t, s.objs, 5, "seed %d", seed)
 	}
 }
+
+// applyOneAtATime applies a reconcile's writes in the order Reconcile issues them, creates, then
+// updates, then deletes, and calls check on what is stored after each one. A node can apply any of
+// those intermediate states, so each must still allow what both the old and the new policy allow.
+func applyOneAtATime[T any](s *writeCounter[T], create, update, del []T, check func(step string, objs map[string]T)) {
+	for i := range create {
+		s.created++
+		s.setName(&create[i], fmt.Sprintf("obj-%03d", s.created))
+		s.objs[s.name(&create[i])] = create[i]
+		check("create "+s.name(&create[i]), s.objs)
+	}
+	for i := range update {
+		s.objs[s.name(&update[i])] = update[i]
+		check("update "+s.name(&update[i]), s.objs)
+	}
+	for i := range del {
+		delete(s.objs, s.name(&del[i]))
+		check("delete "+s.name(&del[i]), s.objs)
+	}
+}
+
+// A peer allowed on ports 80 and 443 by two rules is stored as one merged entry. The purge drops it,
+// because it matches neither rule, and the packer puts one port back in the object it came from and
+// the other in an emptied object. Writing the emptied object first keeps both ports allowed at
+// every step; writing the shrinking object first drops one port until the second write.
+func TestWrites_RefilledObjectIsWrittenBeforeObjectsThatShrink(t *testing.T) {
+	ports80and443 := []policyinfo.Port{tcpPort(80), tcpPort(443)}
+	want := []string{"TCP/443/nil", "TCP/80/nil"}
+
+	t.Run("PolicyEndpoint", func(t *testing.T) {
+		m := &policyEndpointsManager{endpointChunkSize: 2, logger: logr.Discard()}
+		for seed := range int64(5) {
+			s := newPECounter(seed)
+			seedPE(s, m, "pe-a", "", []policyinfo.EndpointInfo{
+				{CIDR: "10.9.0.2", Ports: []policyinfo.Port{tcpPort(80)}},
+				{CIDR: "10.9.0.1", Ports: ports80and443},
+			}, nil, nil)
+			seedPE(s, m, "pe-b", "", []policyinfo.EndpointInfo{{CIDR: "10.9.0.9", Ports: []policyinfo.Port{tcpPort(80)}}}, nil, nil)
+			desired := []policyinfo.EndpointInfo{
+				{CIDR: "10.9.0.2", Ports: []policyinfo.Port{tcpPort(80)}},
+				{CIDR: "10.9.0.1", Ports: []policyinfo.Port{tcpPort(80)}},
+				{CIDR: "10.9.0.1", Ports: []policyinfo.Port{tcpPort(443)}},
+			}
+
+			groups := []resolvers.IngressGroup{{Ingress: desired}}
+			c, u, d, err := m.computePolicyEndpoints(writeTestNP, s.list(), groups, nil, nil)
+			require.NoError(t, err)
+			applyOneAtATime(s, c, u, d, func(step string, objs map[string]policyinfo.PolicyEndpoint) {
+				var stored []policyinfo.EndpointInfo
+				for _, pe := range objs {
+					stored = append(stored, pe.Spec.Ingress...)
+				}
+				assert.Equal(t, want, peerSet(stored)["10.9.0.1"], "seed %d, after %s", seed, step)
+			})
+			assertStoresDesired(t, s.objs, desired, nil)
+		}
+	})
+
+	t.Run("ClusterPolicyEndpoint", func(t *testing.T) {
+		m := &policyEndpointsManager{endpointChunkSize: 2, logger: logr.Discard()}
+		accept := policyinfo.ClusterNetworkPolicyRuleActionAccept
+		cpe := func(name string, ingress ...policyinfo.ClusterEndpointInfo) policyinfo.ClusterPolicyEndpoint {
+			obj := m.newClusterPolicyEndpoint(ClusterPolicyMetadata{Name: writeTestCNP.Name, Tier: writeTestCNP.Spec.Tier,
+				Priority: writeTestCNP.Spec.Priority}, ingress, nil, nil)
+			obj.Name = name
+			return obj
+		}
+		for seed := range int64(5) {
+			s := newCPECounter(seed)
+			s.objs["cpe-a"] = cpe("cpe-a",
+				policyinfo.ClusterEndpointInfo{CIDR: "10.9.0.2", Action: accept, Ports: []policyinfo.Port{tcpPort(80)}},
+				policyinfo.ClusterEndpointInfo{CIDR: "10.9.0.1", Action: accept, Ports: ports80and443})
+			s.objs["cpe-b"] = cpe("cpe-b",
+				policyinfo.ClusterEndpointInfo{CIDR: "10.9.0.9", Action: accept, Ports: []policyinfo.Port{tcpPort(80)}})
+			desired := []policyinfo.ClusterEndpointInfo{
+				{CIDR: "10.9.0.2", Action: accept, Ports: []policyinfo.Port{tcpPort(80)}},
+				{CIDR: "10.9.0.1", Action: accept, Ports: []policyinfo.Port{tcpPort(80)}},
+				{CIDR: "10.9.0.1", Action: accept, Ports: []policyinfo.Port{tcpPort(443)}},
+			}
+
+			c, u, d, err := m.computeClusterPolicyEndpoints(writeTestCNP, s.list(), desired, nil, nil)
+			require.NoError(t, err)
+			applyOneAtATime(s, c, u, d, func(step string, objs map[string]policyinfo.ClusterPolicyEndpoint) {
+				var stored []policyinfo.ClusterEndpointInfo
+				for _, obj := range objs {
+					stored = append(stored, obj.Spec.Ingress...)
+				}
+				assert.Equal(t, want, peerSet(stored)["10.9.0.1/"+string(accept)], "seed %d, after %s", seed, step)
+			})
+			assertStoresDesiredCNP(t, s.objs, desired, nil)
+		}
+	})
+}

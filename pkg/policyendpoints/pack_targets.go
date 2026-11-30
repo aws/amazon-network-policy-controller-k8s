@@ -83,8 +83,11 @@ func (t *packTargets[T]) fillOrder(held func(*T) int) [][]T {
 // result returns the objects to create, update and delete once packing is done. Every modified
 // object is an update candidate; the write step skips the ones whose spec did not change. An
 // emptied object is kept if packing put anything into it.
+//
+// Reconcile writes updates in order. A refilled emptied object only gains endpoints, while a
+// modified one can lose some, including entries the packer moved to the refilled object. So the
+// refilled objects go first, as on main, and a moved entry is never briefly missing.
 func (t *packTargets[T]) result() (create, update, del []T) {
-	update = append(update, t.modified...)
 	for i := range t.potentialDeletes {
 		if !t.empty(&t.potentialDeletes[i]) {
 			update = append(update, t.potentialDeletes[i])
@@ -92,6 +95,7 @@ func (t *packTargets[T]) result() (create, update, del []T) {
 			del = append(del, t.potentialDeletes[i])
 		}
 	}
+	update = append(update, t.modified...)
 	return t.created, update, del
 }
 
