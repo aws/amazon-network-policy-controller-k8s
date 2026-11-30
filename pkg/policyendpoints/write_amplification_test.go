@@ -631,34 +631,55 @@ func TestWrites_RefilledObjectIsWrittenBeforeObjectsThatShrink(t *testing.T) {
 	ports80and443 := []policyinfo.Port{tcpPort(80), tcpPort(443)}
 	want := []string{"TCP/443/nil", "TCP/80/nil"}
 
-	t.Run("PolicyEndpoint", func(t *testing.T) {
-		m := &policyEndpointsManager{endpointChunkSize: 2, logger: logr.Discard()}
-		for seed := range int64(5) {
-			s := newPECounter(seed)
-			seedPE(s, m, "pe-a", "", []policyinfo.EndpointInfo{
-				{CIDR: "10.9.0.2", Ports: []policyinfo.Port{tcpPort(80)}},
-				{CIDR: "10.9.0.1", Ports: ports80and443},
-			}, nil, nil)
-			seedPE(s, m, "pe-b", "", []policyinfo.EndpointInfo{{CIDR: "10.9.0.9", Ports: []policyinfo.Port{tcpPort(80)}}}, nil, nil)
-			desired := []policyinfo.EndpointInfo{
-				{CIDR: "10.9.0.2", Ports: []policyinfo.Port{tcpPort(80)}},
-				{CIDR: "10.9.0.1", Ports: []policyinfo.Port{tcpPort(80)}},
-				{CIDR: "10.9.0.1", Ports: []policyinfo.Port{tcpPort(443)}},
+	m := &policyEndpointsManager{endpointChunkSize: 2, logger: logr.Discard()}
+	type computeFunc func(existing []policyinfo.PolicyEndpoint, desired []policyinfo.EndpointInfo) (c, u, d []policyinfo.PolicyEndpoint, err error)
+	for _, tc := range []struct {
+		name     string
+		metadata PolicyMetadata
+		compute  computeFunc
+	}{
+		{"PolicyEndpoint for a NetworkPolicy", writeTestNPMetadata,
+			func(existing []policyinfo.PolicyEndpoint, desired []policyinfo.EndpointInfo) (c, u, d []policyinfo.PolicyEndpoint, err error) {
+				return m.computePolicyEndpoints(writeTestNP, existing, []resolvers.IngressGroup{{Ingress: desired}}, nil, nil)
+			}},
+		{"PolicyEndpoint for an ApplicationNetworkPolicy",
+			PolicyMetadata{Name: writeTestANP.Name, Namespace: writeTestANP.Namespace, PolicyTypes: writeTestANP.Spec.PolicyTypes,
+				APIVersion: "networking.k8s.aws/v1alpha1", Kind: "ApplicationNetworkPolicy"},
+			func(existing []policyinfo.PolicyEndpoint, desired []policyinfo.EndpointInfo) (c, u, d []policyinfo.PolicyEndpoint, err error) {
+				return m.computeApplicationNetworkPolicyEndpoints(writeTestANP, existing, desired, nil, nil)
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pe := func(name string, ingress ...policyinfo.EndpointInfo) policyinfo.PolicyEndpoint {
+				obj := m.newPolicyEndpoint(tc.metadata, ingress, nil, nil)
+				obj.Name = name
+				return obj
 			}
-
-			groups := []resolvers.IngressGroup{{Ingress: desired}}
-			c, u, d, err := m.computePolicyEndpoints(writeTestNP, s.list(), groups, nil, nil)
-			require.NoError(t, err)
-			applyOneAtATime(s, c, u, d, func(step string, objs map[string]policyinfo.PolicyEndpoint) {
-				var stored []policyinfo.EndpointInfo
-				for _, pe := range objs {
-					stored = append(stored, pe.Spec.Ingress...)
+			for seed := range int64(5) {
+				s := newPECounter(seed)
+				s.objs["pe-a"] = pe("pe-a",
+					policyinfo.EndpointInfo{CIDR: "10.9.0.2", Ports: []policyinfo.Port{tcpPort(80)}},
+					policyinfo.EndpointInfo{CIDR: "10.9.0.1", Ports: ports80and443})
+				s.objs["pe-b"] = pe("pe-b", policyinfo.EndpointInfo{CIDR: "10.9.0.9", Ports: []policyinfo.Port{tcpPort(80)}})
+				desired := []policyinfo.EndpointInfo{
+					{CIDR: "10.9.0.2", Ports: []policyinfo.Port{tcpPort(80)}},
+					{CIDR: "10.9.0.1", Ports: []policyinfo.Port{tcpPort(80)}},
+					{CIDR: "10.9.0.1", Ports: []policyinfo.Port{tcpPort(443)}},
 				}
-				assert.Equal(t, want, peerSet(stored)["10.9.0.1"], "seed %d, after %s", seed, step)
-			})
-			assertStoresDesired(t, s.objs, desired, nil)
-		}
-	})
+
+				c, u, d, err := tc.compute(s.list(), desired)
+				require.NoError(t, err)
+				applyOneAtATime(s, c, u, d, func(step string, objs map[string]policyinfo.PolicyEndpoint) {
+					var stored []policyinfo.EndpointInfo
+					for _, pe := range objs {
+						stored = append(stored, pe.Spec.Ingress...)
+					}
+					assert.Equal(t, want, peerSet(stored)["10.9.0.1"], "seed %d, after %s", seed, step)
+				})
+				assertStoresDesired(t, s.objs, desired, nil)
+			}
+		})
+	}
 
 	t.Run("ClusterPolicyEndpoint", func(t *testing.T) {
 		m := &policyEndpointsManager{endpointChunkSize: 2, logger: logr.Discard()}
