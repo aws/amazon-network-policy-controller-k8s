@@ -126,6 +126,9 @@ Rules that go with this order:
   written for the other.
 - New objects are still created only when every candidate is full, as on `main`.
 - A pass with nothing to place returns early.
+- Updates keep `main`'s order: refilled emptied objects come before objects that kept some
+  endpoints. `Reconcile` writes them one at a time. So an entry the packer moves from a shrinking
+  object into a refilled one is written to its new place before it leaves the old one.
 
 Each pass is greedy, so the passes together can touch more objects than needed.
 - Example: two untouched PEs. A has room for two entries and no pod endpoints. B has room for one
