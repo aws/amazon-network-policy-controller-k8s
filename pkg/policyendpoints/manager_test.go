@@ -912,7 +912,9 @@ func Test_policyEndpointsManager_computeApplicationNetworkPolicyEndpoints(t *tes
 				logger:            zap.New(),
 			}
 			createList, updateList, deleteList, err := m.computeApplicationNetworkPolicyEndpoints(
-				tt.args.anp, tt.args.policyEndpoints, tt.args.ingressRules, tt.args.egressRules, tt.args.podselectorEndpoints)
+				tt.args.anp, tt.args.policyEndpoints,
+				[]resolvers.IngressGroup{{Ingress: tt.args.ingressRules, PodEndpoints: tt.args.podselectorEndpoints}},
+				nil, tt.args.egressRules)
 
 			assert.NoError(t, err)
 			assert.Equal(t, tt.want.createCount, len(createList))
@@ -936,6 +938,53 @@ func Test_policyEndpointsManager_computeApplicationNetworkPolicyEndpoints(t *tes
 			}
 		})
 	}
+}
+
+// A split ApplicationNetworkPolicy keeps each group's rules in that group's object and carries
+// the rules that do not vary by pod once, in the ungrouped object the agent applies to every pod.
+// This is the V2480637764 regression test: before grouping, every selected pod's resolved ports
+// were unioned into one ingress rule applied to every pod, so a pod that did not expose a named
+// port under the policy's intended mapping was still reachable on whatever number a sibling pod
+// resolved it to.
+func Test_policyEndpointsManager_computeApplicationNetworkPolicyEndpoints_perGroup(t *testing.T) {
+	m := &policyEndpointsManager{endpointChunkSize: 100, logger: zap.New()}
+	anp := &policyinfo.ApplicationNetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "anp", Namespace: "default"},
+		Spec: policyinfo.ApplicationNetworkPolicySpec{
+			PolicyTypes: []networking.PolicyType{networking.PolicyTypeIngress},
+		},
+	}
+	protocolTCP := corev1.ProtocolTCP
+	port := func(p int32) []policyinfo.Port { return []policyinfo.Port{{Port: &p, Protocol: &protocolTCP}} }
+	ingress := func(cidr string, p int32) []policyinfo.EndpointInfo {
+		return []policyinfo.EndpointInfo{{CIDR: policyinfo.NetworkAddress(cidr), Ports: port(p)}}
+	}
+	groups := []resolvers.IngressGroup{
+		{Key: "g1", Ingress: ingress("10.0.0.0/8", 8080),
+			PodEndpoints: []policyinfo.PodEndpoint{{Namespace: "default", Name: "web-a"}}},
+		{Key: "g2", Ingress: ingress("10.0.0.0/8", 9090),
+			PodEndpoints: []policyinfo.PodEndpoint{{Namespace: "default", Name: "web-b"}}},
+	}
+
+	createList, _, _, err := m.computeApplicationNetworkPolicyEndpoints(anp, nil, groups, nil, nil)
+	assert.NoError(t, err)
+
+	portsByGroup := map[string][]int32{}
+	podsByGroup := map[string][]string{}
+	for _, pe := range createList {
+		for _, in := range pe.Spec.Ingress {
+			for _, p := range in.Ports {
+				portsByGroup[pe.Spec.TargetGroup] = append(portsByGroup[pe.Spec.TargetGroup], *p.Port)
+			}
+		}
+		for _, podEP := range pe.Spec.PodSelectorEndpoints {
+			podsByGroup[pe.Spec.TargetGroup] = append(podsByGroup[pe.Spec.TargetGroup], podEP.Namespace+"/"+podEP.Name)
+		}
+	}
+	assert.Equal(t, map[string][]int32{"g1": {8080}, "g2": {9090}}, portsByGroup,
+		"web-b must not inherit web-a's resolved port 8080, and vice versa")
+	assert.Equal(t, map[string][]string{"g1": {"default/web-a"}, "g2": {"default/web-b"}}, podsByGroup,
+		"each group's PolicyEndpoint must list only its own pod")
 }
 
 func Test_processANPPolicyEndpoints(t *testing.T) {

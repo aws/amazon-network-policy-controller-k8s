@@ -228,9 +228,64 @@ func Test_applicationNetworkPolicyEndpointsResolver_ResolveApplicationNetworkPol
 	}
 }
 
+// V2480637764: the ANP resolver must call ResolveGroups, not Resolve, so a named ingress port
+// that resolves differently across the selected pods produces one group per resolved set instead
+// of a union applied to every pod. Egress keeps resolving through its own CIDR/FQDN path.
+func Test_applicationNetworkPolicyEndpointsResolver_ResolveApplicationNetworkPolicyGroups(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := mock_client.NewMockClient(ctrl)
+	baseResolver := &mockEndpointsResolver{}
+	resolver := &applicationNetworkPolicyEndpointsResolver{
+		k8sClient:    mockClient,
+		baseResolver: baseResolver,
+		logger:       zap.New(),
+	}
+
+	anp := &policyinfo.ApplicationNetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-anp", Namespace: "default"},
+		Spec: policyinfo.ApplicationNetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			PolicyTypes: []networking.PolicyType{networking.PolicyTypeIngress, networking.PolicyTypeEgress},
+			Ingress: []networking.NetworkPolicyIngressRule{
+				{Ports: []networking.NetworkPolicyPort{{Port: &intstr.IntOrString{Type: intstr.String, StrVal: "http"}}}},
+			},
+			Egress: []policyinfo.ApplicationNetworkPolicyEgressRule{
+				{To: []policyinfo.ApplicationNetworkPolicyPeer{{DomainNames: []policyinfo.DomainName{"example.com"}}}},
+			},
+		},
+	}
+
+	wantGroups := []IngressGroup{
+		{Key: "g1", Ingress: []policyinfo.EndpointInfo{{CIDR: "0.0.0.0/0"}},
+			PodEndpoints: []policyinfo.PodEndpoint{{Namespace: "default", Name: "web-a"}}},
+		{Key: "g2", Ingress: []policyinfo.EndpointInfo{{CIDR: "0.0.0.0/0"}},
+			PodEndpoints: []policyinfo.PodEndpoint{{Namespace: "default", Name: "web-b"}}},
+	}
+	var sawPolicy *networking.NetworkPolicy
+	baseResolver.mockResolveGroups = func(_ context.Context, policy *networking.NetworkPolicy) ([]IngressGroup,
+		[]policyinfo.EndpointInfo, []policyinfo.EndpointInfo, error) {
+		sawPolicy = policy
+		return wantGroups, nil, nil, nil
+	}
+
+	groups, sharedIngress, egress, err := resolver.ResolveApplicationNetworkPolicyGroups(context.Background(), anp)
+
+	assert.NoError(t, err)
+	assert.Equal(t, wantGroups, groups, "groups from the base resolver must pass through untouched")
+	assert.Empty(t, sharedIngress, "the converted policy carries no egress, so ResolveGroups' egress return is always empty here")
+	assert.Equal(t, 1, len(egress), "ANP's own egress (FQDN) must still resolve, independent of grouping")
+	assert.Equal(t, policyinfo.DomainName("example.com"), egress[0].DomainName)
+	// Egress must not reach the converted policy passed to ResolveGroups: it is resolved
+	// separately via computeApplicationNetworkPolicyEgressEndpoints.
+	assert.Empty(t, sawPolicy.Spec.Egress)
+}
+
 // Mock resolver for testing
 type mockEndpointsResolver struct {
-	mockResolve func(ctx context.Context, policy *networking.NetworkPolicy) ([]policyinfo.EndpointInfo, []policyinfo.EndpointInfo, []policyinfo.PodEndpoint, error)
+	mockResolve       func(ctx context.Context, policy *networking.NetworkPolicy) ([]policyinfo.EndpointInfo, []policyinfo.EndpointInfo, []policyinfo.PodEndpoint, error)
+	mockResolveGroups func(ctx context.Context, policy *networking.NetworkPolicy) ([]IngressGroup, []policyinfo.EndpointInfo, []policyinfo.EndpointInfo, error)
 }
 
 func (m *mockEndpointsResolver) Resolve(ctx context.Context, policy *networking.NetworkPolicy) ([]policyinfo.EndpointInfo, []policyinfo.EndpointInfo, []policyinfo.PodEndpoint, error) {
@@ -240,9 +295,13 @@ func (m *mockEndpointsResolver) Resolve(ctx context.Context, policy *networking.
 	return []policyinfo.EndpointInfo{}, []policyinfo.EndpointInfo{}, []policyinfo.PodEndpoint{}, nil
 }
 
-// The ANP resolver only uses Resolve. ResolveGroups is built from it so a stub serves both.
+// The ANP resolver only uses Resolve. ResolveGroups is built from it so a stub serves both,
+// unless mockResolveGroups is set to exercise a real multi-group split.
 func (m *mockEndpointsResolver) ResolveGroups(ctx context.Context, policy *networking.NetworkPolicy) ([]IngressGroup,
 	[]policyinfo.EndpointInfo, []policyinfo.EndpointInfo, error) {
+	if m.mockResolveGroups != nil {
+		return m.mockResolveGroups(ctx, policy)
+	}
 	ingress, egress, podEndpoints, err := m.Resolve(ctx, policy)
 	if err != nil {
 		return nil, nil, nil, err

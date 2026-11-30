@@ -186,7 +186,7 @@ func (m *policyEndpointsManager) Cleanup(ctx context.Context, policy *networking
 func (m *policyEndpointsManager) ReconcileANP(ctx context.Context, anp *policyinfo.ApplicationNetworkPolicy) error {
 	computeStart := time.Now()
 
-	ingressRules, egressRules, podSelectorEndpoints, err := m.anpEndpointsResolver.ResolveApplicationNetworkPolicy(ctx, anp)
+	ingressGroups, sharedIngressRules, egressRules, err := m.anpEndpointsResolver.ResolveApplicationNetworkPolicyGroups(ctx, anp)
 	if err != nil {
 		return err
 	}
@@ -202,7 +202,7 @@ func (m *policyEndpointsManager) ReconcileANP(ctx context.Context, anp *policyin
 		existingPolicyEndpoints = append(existingPolicyEndpoints, policyEndpoint)
 	}
 
-	createList, updateList, deleteList, err := m.computeApplicationNetworkPolicyEndpoints(anp, existingPolicyEndpoints, ingressRules, egressRules, podSelectorEndpoints)
+	createList, updateList, deleteList, err := m.computeApplicationNetworkPolicyEndpoints(anp, existingPolicyEndpoints, ingressGroups, sharedIngressRules, egressRules)
 	if err != nil {
 		return err
 	}
@@ -759,20 +759,9 @@ func (m *policyEndpointsManager) packingPodSelectorEndpoints(metadata PolicyMeta
 // computeApplicationNetworkPolicyEndpoints computes the policy endpoints for the given ANP
 // The return values are list of policy endpoints to create, update and delete
 func (m *policyEndpointsManager) computeApplicationNetworkPolicyEndpoints(anp *policyinfo.ApplicationNetworkPolicy,
-	existingPolicyEndpoints []policyinfo.PolicyEndpoint, ingressEndpoints []policyinfo.EndpointInfo,
-	egressEndpoints []policyinfo.EndpointInfo, podSelectorEndpoints []policyinfo.PodEndpoint) ([]policyinfo.PolicyEndpoint,
+	existingPolicyEndpoints []policyinfo.PolicyEndpoint, ingressGroups []resolvers.IngressGroup,
+	sharedIngressEndpoints, egressEndpoints []policyinfo.EndpointInfo) ([]policyinfo.PolicyEndpoint,
 	[]policyinfo.PolicyEndpoint, []policyinfo.PolicyEndpoint, error) {
-
-	// Process existing endpoints for ANP
-	ingressEndpointsMap, egressEndpointsMap, podSelectorEndpointSet, modifiedEndpoints, potentialDeletes := m.processExistingPolicyEndpoints(
-		anp.Spec.PolicyTypes, existingPolicyEndpoints, ingressEndpoints, egressEndpoints, podSelectorEndpoints,
-	)
-
-	doNotDelete := sets.Set[types.NamespacedName]{}
-
-	var createPolicyEndpoints []policyinfo.PolicyEndpoint
-	var updatePolicyEndpoints []policyinfo.PolicyEndpoint
-	var deletePolicyEndpoints []policyinfo.PolicyEndpoint
 
 	// Create metadata for ApplicationNetworkPolicy
 	anpMetadata := PolicyMetadata{
@@ -785,23 +774,50 @@ func (m *policyEndpointsManager) computeApplicationNetworkPolicyEndpoints(anp *p
 		Kind:        "ApplicationNetworkPolicy",
 	}
 
-	// Reuse existing packing functions - ANP ingress rules are identical to NetworkPolicy
-	createPolicyEndpoints, doNotDeleteIngress := m.packingIngressRules(anpMetadata, ingressEndpointsMap, createPolicyEndpoints, modifiedEndpoints, potentialDeletes)
-	createPolicyEndpoints, doNotDeleteEgress := m.packingEgressRules(anpMetadata, egressEndpointsMap, createPolicyEndpoints, modifiedEndpoints, potentialDeletes)
-	createPolicyEndpoints, doNotDeletePs := m.packingPodSelectorEndpoints(anpMetadata, podSelectorEndpointSet.UnsortedList(), createPolicyEndpoints, modifiedEndpoints, potentialDeletes)
+	var createPolicyEndpoints, updatePolicyEndpoints, deletePolicyEndpoints []policyinfo.PolicyEndpoint
 
-	doNotDelete.Insert(doNotDeleteIngress.UnsortedList()...)
-	doNotDelete.Insert(doNotDeleteEgress.UnsortedList()...)
-	doNotDelete.Insert(doNotDeletePs.UnsortedList()...)
-
-	for _, ep := range potentialDeletes {
-		if doNotDelete.Has(k8s.NamespacedName(&ep)) {
-			updatePolicyEndpoints = append(updatePolicyEndpoints, ep)
-		} else {
-			deletePolicyEndpoints = append(deletePolicyEndpoints, ep)
+	if len(ingressGroups) > 1 {
+		// The selected pods resolved different port sets, so each group gets its own
+		// PolicyEndpoints and the packing runs over that group's existing ones only. Otherwise
+		// one group's rules would be packed into another group's object. packPolicyEndpointGroup
+		// is shared with NetworkPolicy: it is already generic over PolicyMetadata.
+		byGroup := map[string][]policyinfo.PolicyEndpoint{}
+		for _, pe := range existingPolicyEndpoints {
+			byGroup[pe.Spec.TargetGroup] = append(byGroup[pe.Spec.TargetGroup], pe)
 		}
+		seen := sets.New[string]()
+		for _, g := range ingressGroups {
+			seen.Insert(g.Key)
+			c, u, d := m.packPolicyEndpointGroup(anpMetadata, g.Key, byGroup[g.Key], g.Ingress, nil, g.PodEndpoints)
+			createPolicyEndpoints = append(createPolicyEndpoints, c...)
+			updatePolicyEndpoints = append(updatePolicyEndpoints, u...)
+			deletePolicyEndpoints = append(deletePolicyEndpoints, d...)
+		}
+		// Egress and the ingress rules that named no port do not vary by group, so they stay
+		// ungrouped and apply to every pod: one copy serves every group rather than each group
+		// carrying its own. This pass also drains any pre-grouping PolicyEndpoint of the pods it
+		// used to carry.
+		c, u, d := m.packPolicyEndpointGroup(anpMetadata, "", byGroup[""], sharedIngressEndpoints, egressEndpoints, nil)
+		createPolicyEndpoints = append(createPolicyEndpoints, c...)
+		updatePolicyEndpoints = append(updatePolicyEndpoints, u...)
+		deletePolicyEndpoints = append(deletePolicyEndpoints, d...)
+		// Objects of a group that no longer exists have nothing left to carry.
+		for group, pes := range byGroup {
+			if group == "" || seen.Has(group) {
+				continue
+			}
+			deletePolicyEndpoints = append(deletePolicyEndpoints, pes...)
+		}
+	} else {
+		var ingress []policyinfo.EndpointInfo
+		var podSelectorEndpoints []policyinfo.PodEndpoint
+		if len(ingressGroups) == 1 {
+			ingress, podSelectorEndpoints = ingressGroups[0].Ingress, ingressGroups[0].PodEndpoints
+		}
+		createPolicyEndpoints, updatePolicyEndpoints, deletePolicyEndpoints = m.packPolicyEndpointGroup(
+			anpMetadata, "", existingPolicyEndpoints, ingress, egressEndpoints, podSelectorEndpoints)
 	}
-	updatePolicyEndpoints = append(updatePolicyEndpoints, modifiedEndpoints...)
+
 	if len(createPolicyEndpoints) == 0 && len(updatePolicyEndpoints) == 0 {
 		if len(deletePolicyEndpoints) == 0 {
 			newEP := m.newPolicyEndpoint(anpMetadata, nil, nil, nil)
