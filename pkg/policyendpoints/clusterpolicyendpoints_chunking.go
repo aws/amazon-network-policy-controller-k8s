@@ -3,7 +3,6 @@ package policyendpoints
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 
 	"github.com/samber/lo"
 	"golang.org/x/exp/maps"
@@ -278,13 +277,21 @@ func (m *policyEndpointsManager) getClusterEndpointInfoFromHashes(hashes []strin
 // ports removes both problems.
 func (m *policyEndpointsManager) getClusterEndpointInfoKey(info policyinfo.ClusterEndpointInfo) string {
 	hasher := sha256.New()
-	fmt.Fprintf(hasher, "cidr=%s|domainName=%s|action=%s|", info.CIDR, info.DomainName, info.Action)
+	// Each "field=value|" record is assembled in a small scratch buffer and written straight to
+	// the hasher, as in getEndpointInfoKey. This writes the same bytes fmt would, without fmt's
+	// printer pool, so the key costs a fixed number of allocations.
+	var scratch [96]byte
+	write := func(field, value string) {
+		hasher.Write(append(append(append(scratch[:0], field...), value...), '|'))
+	}
+	write("cidr=", string(info.CIDR))
+	write("domainName=", string(info.DomainName))
+	write("action=", string(info.Action))
 	var portScratch [8]policyinfo.Port
 	for _, port := range canonicalPortOrder(info.Ports, portScratch[:]) {
-		fmt.Fprintf(hasher, "proto=%s|port=%s|endPort=%s|",
-			protocolKeyPart(port.Protocol),
-			int32PtrKeyPart(port.Port),
-			int32PtrKeyPart(port.EndPort))
+		write("proto=", protocolKeyPart(port.Protocol))
+		write("port=", int32PtrKeyPart(port.Port))
+		write("endPort=", int32PtrKeyPart(port.EndPort))
 	}
 	return hex.EncodeToString(hasher.Sum(nil))
 }
