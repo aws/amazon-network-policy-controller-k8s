@@ -366,26 +366,6 @@ func TestPolicyReferenceResolver_GetReferredPoliciesForPod(t *testing.T) {
 			},
 		},
 		{
-			name: "policy list returns error",
-			pod: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "frontend",
-					Namespace: "metaverse",
-					Labels: map[string]string{
-						"select":     "pods",
-						"track":      "stable",
-						"deployment": "staging",
-					},
-				},
-			},
-			policyListCalls: []policyListCall{
-				{
-					err: errors.New("list error"),
-				},
-			},
-			wantErr: "failed to fetch policies: list error",
-		},
-		{
 			name: "pod selected by the defined policies",
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -653,16 +633,19 @@ func TestPolicyReferenceResolver_GetReferredPoliciesForPod(t *testing.T) {
 					},
 				).AnyTimes()
 			}
-			for _, item := range tt.policyListCalls {
-				call := item
-				mockClient.EXPECT().List(gomock.Any(), gomock.Any(), client.InNamespace(tt.pod.Namespace), client.UnsafeDisableDeepCopy).DoAndReturn(
-					func(ctx context.Context, policyList *networking.NetworkPolicyList, opts ...client.ListOption) error {
-						for _, policy := range call.policies {
-							policyList.Items = append(policyList.Items, *(policy.DeepCopy()))
-						}
-						return call.err
-					},
-				)
+			// The policies in the pod's namespace are tracked with their specs, as the policy event handler does, and
+			// read by Get when they match.
+			for _, call := range tt.policyListCalls {
+				for i := range call.policies {
+					policy := call.policies[i].DeepCopy()
+					policyTracker.UpdatePolicy(policy)
+					mockClient.EXPECT().Get(gomock.Any(), k8s.NamespacedName(policy), gomock.Any(), client.UnsafeDisableDeepCopy).DoAndReturn(
+						func(ctx context.Context, key types.NamespacedName, p *networking.NetworkPolicy, opts ...client.GetOption) error {
+							*p = *policy.DeepCopy()
+							return nil
+						},
+					).AnyTimes()
+				}
 			}
 
 			got, err := policyResolver.GetReferredPoliciesForPod(context.Background(), tt.pod, tt.podOld)
@@ -1323,7 +1306,6 @@ func TestPolicyReferenceResolver_GetReferredApplicationNetworkPoliciesForPod(t *
 		pod                       *corev1.Pod
 		podOld                    *corev1.Pod
 		policyList                *policyinfo.ApplicationNetworkPolicyList
-		listErr                   error
 		trackedNamespacedPolicies []types.NamespacedName
 		policyGetCalls            []policyGetCall
 		want                      []policyinfo.ApplicationNetworkPolicy
@@ -1389,14 +1371,6 @@ func TestPolicyReferenceResolver_GetReferredApplicationNetworkPoliciesForPod(t *
 					},
 				},
 			},
-		},
-		{
-			name: "policy list returns error",
-			pod: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "default"},
-			},
-			listErr: errors.New("list error"),
-			wantErr: "failed to fetch ANP policies: list error",
 		},
 		{
 			name: "pod selected by the defined policies",
@@ -1538,15 +1512,6 @@ func TestPolicyReferenceResolver_GetReferredApplicationNetworkPoliciesForPod(t *
 			mockClient.EXPECT().Get(gomock.Any(), types.NamespacedName{Name: tt.pod.Namespace},
 				gomock.AssignableToTypeOf(&corev1.Namespace{}), client.UnsafeDisableDeepCopy).Return(nil).MaxTimes(1)
 
-			mockClient.EXPECT().List(gomock.Any(), gomock.Any(), gomock.Any(), client.UnsafeDisableDeepCopy).DoAndReturn(
-				func(ctx context.Context, list *policyinfo.ApplicationNetworkPolicyList, opts ...client.ListOption) error {
-					if tt.policyList != nil {
-						*list = *tt.policyList
-					}
-					return tt.listErr
-				},
-			).AnyTimes()
-
 			for _, call := range tt.policyGetCalls {
 				mockClient.EXPECT().Get(gomock.Any(), call.policyRef, gomock.Any(), client.UnsafeDisableDeepCopy).DoAndReturn(
 					func(ctx context.Context, key types.NamespacedName, obj *policyinfo.ApplicationNetworkPolicy, opts ...client.GetOption) error {
@@ -1557,6 +1522,20 @@ func TestPolicyReferenceResolver_GetReferredApplicationNetworkPoliciesForPod(t *
 					},
 				).AnyTimes()
 			}
+			// The policies in the pod's namespace are tracked with their specs, as the policy event handler does, and
+			// read by Get when they match.
+			if tt.policyList != nil {
+				for i := range tt.policyList.Items {
+					anp := tt.policyList.Items[i].DeepCopy()
+					policyTracker.UpdateGenericPolicy(anp)
+					mockClient.EXPECT().Get(gomock.Any(), k8s.NamespacedName(anp), gomock.Any(), client.UnsafeDisableDeepCopy).DoAndReturn(
+						func(ctx context.Context, key types.NamespacedName, obj *policyinfo.ApplicationNetworkPolicy, opts ...client.GetOption) error {
+							*obj = *anp.DeepCopy()
+							return nil
+						},
+					).AnyTimes()
+				}
+			}
 
 			policyResolver := NewPolicyReferenceResolver(mockClient, policyTracker, log.Log)
 			got, err := policyResolver.GetReferredApplicationNetworkPoliciesForPod(context.Background(), tt.pod, tt.podOld)
@@ -1564,6 +1543,11 @@ func TestPolicyReferenceResolver_GetReferredApplicationNetworkPoliciesForPod(t *
 				assert.EqualError(t, err, tt.wantErr)
 			} else {
 				require.NoError(t, err)
+				byName := func(p []policyinfo.ApplicationNetworkPolicy) func(i, j int) bool {
+					return func(i, j int) bool { return p[i].Namespace+"/"+p[i].Name < p[j].Namespace+"/"+p[j].Name }
+				}
+				sort.Slice(tt.want, byName(tt.want))
+				sort.Slice(got, byName(got))
 				assert.Equal(t, tt.want, got)
 			}
 		})
