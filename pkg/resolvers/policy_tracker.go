@@ -29,6 +29,10 @@ type PolicyTracker interface {
 	GetPolicyNamespaceSelectorPeers(ref types.NamespacedName) (peers []NamespaceSelectorPeer, ok bool)
 	// GetApplicationNetworkPolicyNamespaceSelectorPeers is GetPolicyNamespaceSelectorPeers for an ANP.
 	GetApplicationNetworkPolicyNamespaceSelectorPeers(ref types.NamespacedName) (peers []NamespaceSelectorPeer, ok bool)
+	// GetClusterNetworkPolicySelectors returns the selectors through which a ClusterNetworkPolicy reads pods and
+	// namespaces, parsed when the policy was last updated. ok is false if the policy is not tracked. Callers must not
+	// modify the returned slice.
+	GetClusterNetworkPolicySelectors(name string) (peers []NamespaceSelectorPeer, ok bool)
 }
 
 // NamespaceSelectorPeer is a policy peer with a namespaceSelector, with its selectors parsed. Pod is nil when the peer
@@ -302,7 +306,7 @@ func (t *defaultPolicyTracker) updateCNP(policy *policyinfo.ClusterNetworkPolicy
 	policyName := types.NamespacedName{Name: policy.Name}
 	// CNP is cluster-wide, always assume it has namespace references
 	t.logger.V(1).Info("CNP is cluster-wide, tracking for ns references", "policy", policyName)
-	t.namespacedCNP.Store(policyName, true)
+	t.namespacedCNP.Store(policyName, t.clusterNetworkPolicySelectors(policy))
 
 	if t.containsCNPEgressRules(policy) {
 		t.logger.V(1).Info("CNP contains egress rules", "policy", policyName)
@@ -322,4 +326,54 @@ func (t *defaultPolicyTracker) removeCNP(policy *policyinfo.ClusterNetworkPolicy
 
 func (t *defaultPolicyTracker) containsCNPEgressRules(policy *policyinfo.ClusterNetworkPolicy) bool {
 	return len(policy.Spec.Egress) > 0
+}
+
+// GetClusterNetworkPolicySelectors implements PolicyTracker.
+func (t *defaultPolicyTracker) GetClusterNetworkPolicySelectors(name string) ([]NamespaceSelectorPeer, bool) {
+	return loadNamespaceSelectorPeers(&t.namespacedCNP, types.NamespacedName{Name: name})
+}
+
+// clusterNetworkPolicySelectors returns the selectors through which a CNP reads pods: its subject and the namespaces
+// and pods peers of its rules. An egress pods peer matches on its namespace selector alone, because the services the
+// rule reaches are resolved against every pod in the peer's namespaces, not only the selected ones. A selector that
+// does not parse is replaced by one that selects every pod, so the CNP is queued on every event, as before.
+func (t *defaultPolicyTracker) clusterNetworkPolicySelectors(policy *policyinfo.ClusterNetworkPolicy) []NamespaceSelectorPeer {
+	var peers []NamespaceSelectorPeer
+	add := func(nsSelector, podSelector *metav1.LabelSelector) {
+		ns, err := metav1.LabelSelectorAsSelector(nsSelector)
+		peer := NamespaceSelectorPeer{Namespace: ns}
+		if err == nil && podSelector != nil {
+			peer.Pod, err = metav1.LabelSelectorAsSelector(podSelector)
+		}
+		if err != nil {
+			t.logger.Info("Unable to parse ClusterNetworkPolicy selector, queueing it on every event",
+				"policy", policy.Name, "err", err)
+			peer = NamespaceSelectorPeer{Namespace: labels.Everything()}
+		}
+		peers = append(peers, peer)
+	}
+	if subject := policy.Spec.Subject; subject.Namespaces != nil {
+		add(subject.Namespaces, nil)
+	} else if subject.Pods != nil {
+		add(&subject.Pods.NamespaceSelector, &subject.Pods.PodSelector)
+	}
+	for _, rule := range policy.Spec.Ingress {
+		for _, peer := range rule.From {
+			if peer.Namespaces != nil {
+				add(peer.Namespaces, nil)
+			} else if peer.Pods != nil {
+				add(&peer.Pods.NamespaceSelector, &peer.Pods.PodSelector)
+			}
+		}
+	}
+	for _, rule := range policy.Spec.Egress {
+		for _, peer := range rule.To {
+			if peer.Namespaces != nil {
+				add(peer.Namespaces, nil)
+			} else if peer.Pods != nil {
+				add(&peer.Pods.NamespaceSelector, nil)
+			}
+		}
+	}
+	return peers
 }
