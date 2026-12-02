@@ -2,6 +2,7 @@ package policyendpoints
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"testing"
 	"time"
@@ -13,11 +14,15 @@ import (
 	networking "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	policyinfo "github.com/aws/amazon-network-policy-controller-k8s/api/v1alpha1"
 	mock_client "github.com/aws/amazon-network-policy-controller-k8s/mocks/controller-runtime/client"
+	policyequality "github.com/aws/amazon-network-policy-controller-k8s/pkg/equality"
+	"github.com/aws/amazon-network-policy-controller-k8s/pkg/resolvers"
 )
 
 func Test_policyEndpointsManager_computePolicyEndpoints(t *testing.T) {
@@ -456,8 +461,10 @@ func Test_policyEndpointsManager_computePolicyEndpoints(t *testing.T) {
 			m := &policyEndpointsManager{
 				endpointChunkSize: tt.fields.endpointChunkSize,
 			}
+			// One ungrouped group, which is what a policy whose pods agree resolves to.
+			groups := []resolvers.IngressGroup{{Ingress: tt.args.ingressRules, PodEndpoints: tt.args.podselectorEndpoints}}
 			createList, updateList, deleteList, err := m.computePolicyEndpoints(tt.args.policy, tt.args.policyEndpoints,
-				tt.args.ingressRules, tt.args.egressRules, tt.args.podselectorEndpoints)
+				groups, nil, tt.args.egressRules)
 
 			if len(tt.wantErr) > 0 {
 				assert.EqualError(t, err, tt.wantErr)
@@ -1621,12 +1628,290 @@ func Test_combineClusterRulesEndpoints(t *testing.T) {
 			endpoints: []policyinfo.ClusterEndpointInfo{},
 			expected:  nil,
 		},
+		{
+			// An all-ports Deny must not widen an Accept for the same peer, or narrow it.
+			name: "all ports does not absorb the ports of another action",
+			endpoints: []policyinfo.ClusterEndpointInfo{
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionAccept,
+					Ports: []policyinfo.Port{{Protocol: &protocol, Port: &port80}}},
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny},
+			},
+			expected: []policyinfo.ClusterEndpointInfo{
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionAccept,
+					Ports: []policyinfo.Port{{Protocol: &protocol, Port: &port80}}},
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny},
+			},
+		},
+		{
+			name: "all ports absorbs specific ports for Pass",
+			endpoints: []policyinfo.ClusterEndpointInfo{
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionPass,
+					Ports: []policyinfo.Port{{Protocol: &protocol, Port: &port80}}},
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionPass},
+			},
+			expected: []policyinfo.ClusterEndpointInfo{
+				{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionPass, Ports: []policyinfo.Port{}},
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := combineClusterRulesEndpoints(tt.endpoints)
 			assert.ElementsMatch(t, tt.expected, result)
+		})
+	}
+}
+
+func Test_getCombineKey(t *testing.T) {
+	assert.Equal(t, "fqdn|a.example.com|", getCombineKey(policyinfo.EndpointInfo{DomainName: "a.example.com"}))
+	assert.Equal(t, "cidr|0.0.0.0/0|", getCombineKey(policyinfo.EndpointInfo{CIDR: "0.0.0.0/0"}))
+	// Excepts are sorted and each one is terminated by "|", so different except
+	// lists can never produce the same key.
+	assert.Equal(t, "cidr|0.0.0.0/0|10.0.0.0/32|10.0.0.1/32|",
+		getCombineKey(policyinfo.EndpointInfo{CIDR: "0.0.0.0/0",
+			Except: []policyinfo.NetworkAddress{"10.0.0.1/32", "10.0.0.0/32"}}))
+}
+
+// A split policy carries its pod-independent ingress once, in the ungrouped PolicyEndpoint that
+// the agent applies to every pod, rather than a copy in each group's object.
+func Test_policyEndpointsManager_sharedIngressStaysUngrouped(t *testing.T) {
+	m := &policyEndpointsManager{endpointChunkSize: 100, logger: logr.Discard()}
+	policy := &networking.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "np", Namespace: "ns"},
+		Spec: networking.NetworkPolicySpec{
+			PolicyTypes: []networking.PolicyType{networking.PolicyTypeIngress},
+		},
+	}
+	ingress := func(cidr string) []policyinfo.EndpointInfo {
+		return []policyinfo.EndpointInfo{{CIDR: policyinfo.NetworkAddress(cidr)}}
+	}
+	groups := []resolvers.IngressGroup{
+		{Key: "g1", Ingress: ingress("1.1.1.1/32"), PodEndpoints: []policyinfo.PodEndpoint{{Namespace: "ns", Name: "a"}}},
+		{Key: "g2", Ingress: ingress("2.2.2.2/32"), PodEndpoints: []policyinfo.PodEndpoint{{Namespace: "ns", Name: "b"}}},
+	}
+
+	createList, _, _, err := m.computePolicyEndpoints(policy, nil, groups, ingress("9.9.9.9/32"), nil)
+	assert.NoError(t, err)
+
+	byGroup := map[string][]string{}
+	for _, pe := range createList {
+		for _, in := range pe.Spec.Ingress {
+			byGroup[pe.Spec.TargetGroup] = append(byGroup[pe.Spec.TargetGroup], string(in.CIDR))
+		}
+	}
+	assert.Equal(t, map[string][]string{
+		"g1": {"1.1.1.1/32"},
+		"g2": {"2.2.2.2/32"},
+		"":   {"9.9.9.9/32"},
+	}, byGroup, "the shared rule belongs to the ungrouped object alone, not to either group")
+}
+
+// A CNP rule with no ports matches every port, so merging it with a port-80 rule for the same
+// peer and action must keep every port, not narrow the merged rule to port 80. For a Deny rule
+// the narrowed entry would let through traffic the policy denies.
+func TestCombineClusterRulesEndpoints_AllPortsWins(t *testing.T) {
+	protocolTCP := corev1.ProtocolTCP
+	port80 := int32(80)
+	for _, order := range [][]int{{0, 1}, {1, 0}} {
+		in := []policyinfo.ClusterEndpointInfo{
+			{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny,
+				Ports: []policyinfo.Port{{Protocol: &protocolTCP, Port: &port80}}},
+			{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny},
+		}
+		result := combineClusterRulesEndpoints([]policyinfo.ClusterEndpointInfo{in[order[0]], in[order[1]]})
+
+		assert.Len(t, result, 1)
+		assert.Empty(t, result[0].Ports, "order %v: all ports must win", order)
+	}
+}
+
+// The merge runs on each CPE after packing, so a CPE that holds both rules for a peer must store
+// the peer with every port.
+func TestComputeClusterPolicyEndpoints_AllPortsRuleIsNotNarrowed(t *testing.T) {
+	m := &policyEndpointsManager{endpointChunkSize: 200, logger: zap.New()}
+	protocolTCP := corev1.ProtocolTCP
+	port80 := int32(80)
+	cnp := &policyinfo.ClusterNetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "cnp"},
+		Spec: policyinfo.ClusterNetworkPolicySpec{Tier: "Admin", Priority: 10}}
+	ingress := []policyinfo.ClusterEndpointInfo{
+		{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny},
+		{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny,
+			Ports: []policyinfo.Port{{Protocol: &protocolTCP, Port: &port80}}},
+	}
+
+	created, _, _, err := m.computeClusterPolicyEndpoints(cnp, nil, ingress, nil, nil)
+	assert.NoError(t, err)
+	assert.Len(t, created, 1)
+	assert.Len(t, created[0].Spec.Ingress, 1)
+	assert.Empty(t, created[0].Spec.Ingress[0].Ports, "the peer must be denied on every port")
+}
+
+// A domain egress rule that lists ports, none of which convert, must not become an every-port entry.
+// Named ports cannot be resolved for a domain. When such an entry shares a CPE with a numeric-port
+// rule for the same domain, the merge keeps every port, so the domain would be open on all of them.
+// A rule that omits ports still means every port. Both cases run through resolution and packing.
+func TestComputeClusterPolicyEndpoints_DomainRuleWithOnlyNamedPorts(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = policyinfo.AddToScheme(scheme)
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-alpha", Labels: map[string]string{"team": "alpha"}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "team-alpha", Labels: map[string]string{"app": "web"}},
+			Status: corev1.PodStatus{PodIP: "10.0.1.1"}},
+	).Build()
+	cnpResolver := resolvers.NewClusterNetworkPolicyEndpointsResolver(k8sClient, logr.Discard())
+	m := &policyEndpointsManager{endpointChunkSize: 200, logger: zap.New()}
+
+	namedPort := "https"
+	named := []policyinfo.ClusterNetworkPolicyPort{{NamedPort: &namedPort}}
+	numeric := []policyinfo.ClusterNetworkPolicyPort{{PortNumber: &policyinfo.CNPPort{Protocol: corev1.ProtocolTCP, Port: 443}}}
+	domainRule := func(ports *[]policyinfo.ClusterNetworkPolicyPort) policyinfo.ClusterNetworkPolicyEgressRule {
+		return policyinfo.ClusterNetworkPolicyEgressRule{
+			Action: policyinfo.ClusterNetworkPolicyRuleActionAccept,
+			To:     []policyinfo.ClusterNetworkPolicyEgressPeer{{DomainNames: []policyinfo.DomainName{"example.com"}}},
+			Ports:  ports,
+		}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		first     *[]policyinfo.ClusterNetworkPolicyPort
+		wantPorts []int32 // nil means every port
+	}{
+		{"named ports only, plus a numeric rule", &named, []int32{443}},
+		{"ports omitted, plus a numeric rule", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cnp := &policyinfo.ClusterNetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "cnp"},
+				Spec: policyinfo.ClusterNetworkPolicySpec{
+					Tier: "Admin", Priority: 10,
+					Subject: policyinfo.ClusterNetworkPolicySubject{Pods: &policyinfo.NamespacedPod{
+						NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"team": "alpha"}},
+						PodSelector:       metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+					}},
+					Egress: []policyinfo.ClusterNetworkPolicyEgressRule{domainRule(tc.first), domainRule(&numeric)},
+				},
+			}
+			ingress, egress, pods, err := cnpResolver.ResolveClusterNetworkPolicy(context.Background(), cnp)
+			assert.NoError(t, err)
+
+			created, _, _, err := m.computeClusterPolicyEndpoints(cnp, nil, ingress, egress, pods)
+			assert.NoError(t, err)
+			assert.Len(t, created, 1)
+			var domainEntries []policyinfo.ClusterEndpointInfo
+			for _, entry := range created[0].Spec.Egress {
+				if entry.DomainName == "example.com" {
+					domainEntries = append(domainEntries, entry)
+				}
+			}
+			assert.Len(t, domainEntries, 1)
+			if len(domainEntries) != 1 {
+				return
+			}
+			var gotPorts []int32
+			for _, port := range domainEntries[0].Ports {
+				gotPorts = append(gotPorts, *port.Port)
+			}
+			assert.Equal(t, tc.wantPorts, gotPorts)
+		})
+	}
+}
+
+// allPortsDenyRules is what the resolver produces for two Deny rules for one peer, one with port 80
+// and one with no ports.
+func allPortsDenyRules() []policyinfo.ClusterEndpointInfo {
+	protocolTCP := corev1.ProtocolTCP
+	port80 := int32(80)
+	return []policyinfo.ClusterEndpointInfo{
+		{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny,
+			Ports: []policyinfo.Port{{Protocol: &protocolTCP, Port: &port80}}},
+		{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny},
+	}
+}
+
+var allPortsDenyCNP = &policyinfo.ClusterNetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "cnp"},
+	Spec: policyinfo.ClusterNetworkPolicySpec{Tier: "Admin", Priority: 10}}
+
+// A CPE that an older build stored with the narrowed entry is widened on the next reconcile. The
+// stored entry matches the port-80 rule, so it is kept, and the all-ports rule is packed into the
+// same CPE, where the merge must absorb the port.
+func TestComputeClusterPolicyEndpoints_WidensANarrowedStoredCPE(t *testing.T) {
+	m := &policyEndpointsManager{endpointChunkSize: 200, logger: zap.New()}
+	protocolTCP := corev1.ProtocolTCP
+	port80 := int32(80)
+	stored := policyinfo.ClusterPolicyEndpoint{
+		ObjectMeta: metav1.ObjectMeta{Name: "cnp-abc"},
+		Spec: policyinfo.ClusterPolicyEndpointSpec{
+			PolicyRef: policyinfo.ClusterPolicyReference{Name: "cnp"}, Tier: "Admin", Priority: 10,
+			Ingress: []policyinfo.ClusterEndpointInfo{{CIDR: "10.0.0.1/32", Action: policyinfo.ClusterNetworkPolicyRuleActionDeny,
+				Ports: []policyinfo.Port{{Protocol: &protocolTCP, Port: &port80}}}},
+		},
+	}
+
+	created, updated, deleted, err := m.computeClusterPolicyEndpoints(allPortsDenyCNP, []policyinfo.ClusterPolicyEndpoint{stored},
+		allPortsDenyRules(), nil, nil)
+	assert.NoError(t, err)
+	assert.Empty(t, created)
+	assert.Empty(t, deleted)
+	if assert.Len(t, updated, 1) {
+		assert.Equal(t, "cnp-abc", updated[0].Name)
+		if assert.Len(t, updated[0].Spec.Ingress, 1) {
+			assert.Empty(t, updated[0].Spec.Ingress[0].Ports, "the peer must be denied on every port")
+		}
+	}
+}
+
+// Once stored, an all-ports entry merged from two rules must not be rewritten on the next reconcile,
+// whether both rules share a CPE or each has its own. The stored copy is read back as the API server
+// returns it, with an empty port list as nil.
+func TestComputeClusterPolicyEndpoints_AllPortsRuleIsStable(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		chunkSize int
+		wantCPEs  int
+	}{
+		{"both rules in one CPE", 200, 1},
+		{"each rule in its own CPE", 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &policyEndpointsManager{endpointChunkSize: tc.chunkSize, logger: zap.New()}
+			created, _, _, err := m.computeClusterPolicyEndpoints(allPortsDenyCNP, nil, allPortsDenyRules(), nil, nil)
+			assert.NoError(t, err)
+			if !assert.Len(t, created, tc.wantCPEs) {
+				return
+			}
+
+			// Creates use GenerateName, so name them as the API server would, and read back an empty
+			// port list as nil.
+			stored := map[string]policyinfo.ClusterPolicyEndpoint{}
+			var existing []policyinfo.ClusterPolicyEndpoint
+			var allPorts, entries int
+			for i, cpe := range created {
+				cpe = *cpe.DeepCopy()
+				cpe.Name = fmt.Sprintf("cnp-%d", i)
+				for j := range cpe.Spec.Ingress {
+					entries++
+					if len(cpe.Spec.Ingress[j].Ports) == 0 {
+						allPorts++
+						cpe.Spec.Ingress[j].Ports = nil
+					}
+				}
+				stored[cpe.Name] = cpe
+				existing = append(existing, cpe)
+			}
+			assert.Equal(t, tc.wantCPEs, entries, "one entry per CPE after the merge")
+			assert.Equal(t, 1, allPorts, "exactly one entry must keep every port")
+
+			created, updated, deleted, err := m.computeClusterPolicyEndpoints(allPortsDenyCNP, existing, allPortsDenyRules(), nil, nil)
+			assert.NoError(t, err)
+			assert.Empty(t, created)
+			assert.Empty(t, deleted)
+			for _, cpe := range updated {
+				assert.True(t, policyequality.EqualClusterPolicyEndpointSpec(stored[cpe.Name].Spec, cpe.Spec),
+					"%s must not be rewritten: stored %+v, computed %+v", cpe.Name, stored[cpe.Name].Spec.Ingress, cpe.Spec.Ingress)
+			}
 		})
 	}
 }
