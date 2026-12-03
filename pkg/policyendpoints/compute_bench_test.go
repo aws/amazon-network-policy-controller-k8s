@@ -1,6 +1,7 @@
 package policyendpoints
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -12,8 +13,15 @@ import (
 
 // BenchmarkComputePolicyEndpoints_NoOp measures the reconcile path the controller runs most: a
 // policy of 25 objects (5,000 peers and 5,000 pods at the default chunk size) whose resolved
-// endpoints have not changed. Port lists come single, sorted, or in non-canonical order.
+// endpoints have not changed. Port lists come single, sorted, or in non-canonical order. Twelve
+// ports is past the 8 that a rule key sorts without allocating.
 func BenchmarkComputePolicyEndpoints_NoOp(b *testing.B) {
+	twelve := make([]policyinfo.Port, 12)
+	for i := range twelve {
+		twelve[i] = tcpPort(int32(8000 + i))
+	}
+	twelveReversed := slices.Clone(twelve)
+	slices.Reverse(twelveReversed)
 	for _, bc := range []struct {
 		name  string
 		ports []policyinfo.Port
@@ -21,6 +29,8 @@ func BenchmarkComputePolicyEndpoints_NoOp(b *testing.B) {
 		{"one port", []policyinfo.Port{tcpPort(80)}},
 		{"two ports sorted", []policyinfo.Port{tcpPort(80), tcpPort(443)}},
 		{"two ports unsorted", []policyinfo.Port{tcpPort(443), tcpPort(80)}},
+		{"twelve ports sorted", twelve},
+		{"twelve ports unsorted", twelveReversed},
 	} {
 		b.Run(bc.name, func(b *testing.B) {
 			m := &policyEndpointsManager{endpointChunkSize: 200, logger: logr.Discard()}
