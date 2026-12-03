@@ -480,41 +480,47 @@ func TestWrites_PodThatIsTargetAndPeer_WritesOnlyObjectsItLeft(t *testing.T) {
 // The set of objects being written carries from one packing pass to the next. Here the purge only
 // marks a, which has no room. The new peer goes into u, the last object with ingress room, and from
 // then on u is being written, so the new pod must follow it there rather than into b, which has
-// pod room but would otherwise not be written at all.
+// pod room but would otherwise not be written at all. Each seed lists the objects in another order,
+// so the result cannot come from list order putting u before b.
 func TestWrites_ObjectFilledInOnePassIsPreferredInTheNext(t *testing.T) {
 	m := &policyEndpointsManager{endpointChunkSize: 2, logger: logr.Discard()}
-	s := newPECounter(1)
 	p80 := []policyinfo.Port{tcpPort(80)}
 	peer := func(i int) policyinfo.EndpointInfo { return policyinfo.EndpointInfo{CIDR: peerIP(i), Ports: p80} }
 	gone := []policyinfo.EndpointInfo{{CIDR: "10.8.0.1", Ports: p80}}
-	seedPE(s, m, "a", "", []policyinfo.EndpointInfo{peer(0), peer(1)}, gone, podEndpoints([]int{0, 1}))
-	seedPE(s, m, "b", "", []policyinfo.EndpointInfo{peer(2), peer(3)}, nil, podEndpoints([]int{2}))
-	seedPE(s, m, "u", "", []policyinfo.EndpointInfo{peer(4)}, nil, podEndpoints([]int{3}))
-
 	ingress := peers(6, p80)
 	pods := podEndpoints(seq(5))
-	writes := reconcileNP(t, m, s, ingress, pods)
+	for seed := range int64(10) {
+		s := newPECounter(seed)
+		seedPE(s, m, "a", "", []policyinfo.EndpointInfo{peer(0), peer(1)}, gone, podEndpoints([]int{0, 1}))
+		seedPE(s, m, "b", "", []policyinfo.EndpointInfo{peer(2), peer(3)}, nil, podEndpoints([]int{2}))
+		seedPE(s, m, "u", "", []policyinfo.EndpointInfo{peer(4)}, nil, podEndpoints([]int{3}))
 
-	assert.Equal(t, 2, writes, "only a, which lost its egress, and u, which takes the new peer and pod")
-	assert.Equal(t, podEndpoints([]int{2}), s.objs["b"].Spec.PodSelectorEndpoints)
-	assertStoresDesired(t, s.objs, ingress, pods)
+		writes := reconcileNP(t, m, s, ingress, pods)
+
+		assert.Equal(t, 2, writes, "seed %d: only a, which lost its egress, and u, which takes the new peer and pod", seed)
+		assert.Equal(t, podEndpoints([]int{2}), s.objs["b"].Spec.PodSelectorEndpoints, "seed %d", seed)
+		assertStoresDesired(t, s.objs, ingress, pods)
+	}
 }
 
 // An object whose target group changes is written anyway, so it is the cheapest place for a new
-// endpoint, ahead of an untouched object that sorts first.
+// endpoint, ahead of an untouched object that sorts first and has more room. Each seed lists the
+// objects in another order, so the result cannot come from list order.
 func TestWrites_RegroupedObjectTakesNewEndpointsFirst(t *testing.T) {
 	m := &policyEndpointsManager{endpointChunkSize: 3, logger: logr.Discard()}
-	s := newPECounter(1)
-	seedPE(s, m, "b-untouched", "", nil, nil, podEndpoints([]int{1}))
-	seedPE(s, m, "z-regrouped", "g1", nil, nil, podEndpoints([]int{2, 3}))
-
 	pods := podEndpoints([]int{1, 2, 3, 4})
-	writes := reconcileNP(t, m, s, nil, pods)
+	for seed := range int64(10) {
+		s := newPECounter(seed)
+		seedPE(s, m, "b-untouched", "", nil, nil, podEndpoints([]int{1}))
+		seedPE(s, m, "z-regrouped", "g1", nil, nil, podEndpoints([]int{2, 3}))
 
-	assert.Equal(t, 1, writes)
-	assert.Equal(t, podEndpoints([]int{1}), s.objs["b-untouched"].Spec.PodSelectorEndpoints)
-	assert.Empty(t, s.objs["z-regrouped"].Spec.TargetGroup)
-	assertStoresDesired(t, s.objs, nil, pods)
+		writes := reconcileNP(t, m, s, nil, pods)
+
+		assert.Equal(t, 1, writes, "seed %d", seed)
+		assert.Equal(t, podEndpoints([]int{1}), s.objs["b-untouched"].Spec.PodSelectorEndpoints, "seed %d", seed)
+		assert.Empty(t, s.objs["z-regrouped"].Spec.TargetGroup, "seed %d", seed)
+		assertStoresDesired(t, s.objs, nil, pods)
+	}
 }
 
 // Whether an emptied object is kept must depend on what it holds after packing, not on its name.
