@@ -60,19 +60,7 @@ func (t *packTargets[T]) markWritten(obj *T) {
 // up in one object while the others stay full. Ties, and the objects being written, go by name, so
 // the order does not depend on list order.
 func (t *packTargets[T]) fillOrder(held func(*T) int) [][]T {
-	sort.Slice(t.modified, func(i, j int) bool {
-		ni, nj := t.name(&t.modified[i]), t.name(&t.modified[j])
-		wi, wj := t.written.Has(ni), t.written.Has(nj)
-		if wi != wj {
-			return wi
-		}
-		if !wi {
-			if hi, hj := held(&t.modified[i]), held(&t.modified[j]); hi != hj {
-				return hi < hj
-			}
-		}
-		return ni < nj
-	})
+	t.sortModified(held)
 	n := 0
 	for n < len(t.modified) && t.written.Has(t.name(&t.modified[n])) {
 		n++
@@ -84,10 +72,14 @@ func (t *packTargets[T]) fillOrder(held func(*T) int) [][]T {
 // object is an update candidate; the write step skips the ones whose spec did not change. An
 // emptied object is kept if packing put anything into it.
 //
-// Reconcile writes updates one at a time, in this order. Refilled emptied objects go first, as on
-// main. So an entry the packer moves from a modified object into a refilled one is written to its
-// new place before it leaves the old one. This does not cover every move: an entry that moves out
-// of a refilled object, or between two modified objects, can still be briefly missing, as on main.
+// Reconcile writes updates one at a time, in the order set here: refilled emptied objects first,
+// in name order (see sortPotentialDeletes), then the modified objects being written, by name, then
+// the rest by name, which are usually unchanged and skipped. Refilled objects go first so that an
+// entry the packer moves from a modified object into a refilled one is written to its new place
+// before it leaves the old one. This does not cover every move: an entry that moves out of a
+// refilled object, or between two modified objects, can still be briefly missing.
+//
+// A reconcile that writes nothing, the most common kind, has nothing to order and skips the sort.
 func (t *packTargets[T]) result() (create, update, del []T) {
 	for i := range t.potentialDeletes {
 		if !t.empty(&t.potentialDeletes[i]) {
@@ -96,8 +88,29 @@ func (t *packTargets[T]) result() (create, update, del []T) {
 			del = append(del, t.potentialDeletes[i])
 		}
 	}
+	if t.written.Len() > 0 {
+		t.sortModified(nil)
+	}
 	update = append(update, t.modified...)
 	return t.created, update, del
+}
+
+// sortModified puts the modified objects being written first, by name. The untouched ones follow,
+// by held, fewest first, if held is given, and then by name.
+func (t *packTargets[T]) sortModified(held func(*T) int) {
+	sort.Slice(t.modified, func(i, j int) bool {
+		ni, nj := t.name(&t.modified[i]), t.name(&t.modified[j])
+		wi, wj := t.written.Has(ni), t.written.Has(nj)
+		if wi != wj {
+			return wi
+		}
+		if !wi && held != nil {
+			if hi, hj := held(&t.modified[i]), held(&t.modified[j]); hi != hj {
+				return hi < hj
+			}
+		}
+		return ni < nj
+	})
 }
 
 // addExisting files an existing object after the purge step. changed reports whether purging
