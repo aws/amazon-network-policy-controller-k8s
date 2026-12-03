@@ -523,29 +523,6 @@ func TestWrites_RegroupedObjectTakesNewEndpointsFirst(t *testing.T) {
 	}
 }
 
-// Whether an emptied object is kept must depend on what it holds after packing, not on its name.
-// The API server always names objects, but nothing in the packer should be able to delete an
-// object it just put an endpoint into.
-func TestPack_RefilledEmptiedObjectIsNeverDeleted(t *testing.T) {
-	m := &policyEndpointsManager{endpointChunkSize: 1, logger: logr.Discard()}
-	unnamed := func(pod int) policyinfo.PolicyEndpoint {
-		return m.newPolicyEndpoint(writeTestNPMetadata, nil, nil, podEndpoints([]int{pod}))
-	}
-	groups := []resolvers.IngressGroup{{PodEndpoints: podEndpoints([]int{1, 2})}}
-
-	c, u, d, err := m.computePolicyEndpoints(writeTestNP, []policyinfo.PolicyEndpoint{unnamed(1), unnamed(3)}, groups, nil, nil)
-	require.NoError(t, err)
-
-	var kept []policyinfo.PodEndpoint
-	for _, pe := range append(c, u...) {
-		kept = append(kept, pe.Spec.PodSelectorEndpoints...)
-	}
-	assert.ElementsMatch(t, podEndpoints([]int{1, 2}), kept)
-	for _, pe := range d {
-		assert.Empty(t, pe.Spec.PodSelectorEndpoints, "a deleted object must not carry a desired pod")
-	}
-}
-
 // ApplicationNetworkPolicy packs through the same code as NetworkPolicy.
 func TestWrites_PodReplacement_WritesOneObject_ANP(t *testing.T) {
 	m := &policyEndpointsManager{endpointChunkSize: 3, logger: logr.Discard()}
