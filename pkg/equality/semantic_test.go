@@ -235,6 +235,24 @@ func TestEqualPolicyEndpointSpec_DomainNameEndpoints(t *testing.T) {
 
 // --- ClusterPolicyEndpointSpec tests ---
 
+// An entry with no ports means every port. The merge stores it as an empty list, which the API server
+// reads back as nil, so the two must compare equal or every such CPE is rewritten on each reconcile.
+func TestEqualClusterPolicyEndpointSpec_NilVsEmptyPorts(t *testing.T) {
+	deny := policyinfo.ClusterNetworkPolicyRuleActionDeny
+	spec := func(ports []policyinfo.Port) policyinfo.ClusterPolicyEndpointSpec {
+		return policyinfo.ClusterPolicyEndpointSpec{
+			PolicyRef: policyinfo.ClusterPolicyReference{Name: "cnp"},
+			Tier:      policyinfo.AdminTier,
+			Priority:  100,
+			Ingress:   []policyinfo.ClusterEndpointInfo{{CIDR: "10.0.0.1/32", Action: deny, Ports: ports}},
+			Egress:    []policyinfo.ClusterEndpointInfo{{DomainName: "example.com", Action: deny, Ports: ports}},
+		}
+	}
+
+	assert.True(t, EqualClusterPolicyEndpointSpec(spec(nil), spec([]policyinfo.Port{})),
+		"nil and empty ports both mean every port")
+}
+
 func TestEqualClusterPolicyEndpointSpec_IngressOrderInsensitive(t *testing.T) {
 	accept := policyinfo.ClusterNetworkPolicyRuleActionAccept
 
