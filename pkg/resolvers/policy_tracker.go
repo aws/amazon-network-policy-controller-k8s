@@ -29,6 +29,11 @@ type PolicyTracker interface {
 	GetPolicyNamespaceSelectorPeers(ref types.NamespacedName) (peers []NamespaceSelectorPeer, ok bool)
 	// GetApplicationNetworkPolicyNamespaceSelectorPeers is GetPolicyNamespaceSelectorPeers for an ANP.
 	GetApplicationNetworkPolicyNamespaceSelectorPeers(ref types.NamespacedName) (peers []NamespaceSelectorPeer, ok bool)
+	// RangeNetworkPolicyPodSelectors calls fn with the name and parsed pod selectors of every NetworkPolicy in
+	// namespace. fn must not modify the selectors or call back into the tracker.
+	RangeNetworkPolicyPodSelectors(namespace string, fn func(name string, s *PodSelectors))
+	// RangeApplicationNetworkPolicyPodSelectors is RangeNetworkPolicyPodSelectors for ApplicationNetworkPolicies.
+	RangeApplicationNetworkPolicyPodSelectors(namespace string, fn func(name string, s *PodSelectors))
 }
 
 // NamespaceSelectorPeer is a policy peer with a namespaceSelector, with its selectors parsed. Pod is nil when the peer
@@ -61,6 +66,10 @@ type defaultPolicyTracker struct {
 	egressRulesANP      sync.Map
 	namespacedCNP       sync.Map
 	egressRulesCNP      sync.Map
+	// npPodSelectors and anpPodSelectors keep every policy's parsed PodSelectors by namespace, so that the pod event
+	// path does not list a namespace's policies or parse their selectors.
+	npPodSelectors  podSelectorIndex
+	anpPodSelectors podSelectorIndex
 }
 
 // TODO: consolidation the tracker for NP, ANP and CNP
@@ -89,9 +98,11 @@ func (t *defaultPolicyTracker) RemoveGenericPolicy(obj client.Object) {
 }
 
 func (t *defaultPolicyTracker) updateANP(policy *policyinfo.ApplicationNetworkPolicy) {
+	selectors := t.applicationNetworkPolicyPodSelectors(policy)
+	t.anpPodSelectors.store(policy.Namespace, policy.Name, selectors)
 	if t.containsANPNamespaceReference(policy) {
 		t.logger.V(1).Info("ANP contains ns references", "policy", k8s.NamespacedName(policy))
-		t.namespacedANP.Store(k8s.NamespacedName(policy), t.anpNamespaceSelectorPeers(policy))
+		t.namespacedANP.Store(k8s.NamespacedName(policy), selectors.NamespacePeers)
 	} else {
 		t.logger.V(1).Info("ANP no ns references, remove tracking", "policy", k8s.NamespacedName(policy))
 		t.namespacedANP.Delete(k8s.NamespacedName(policy))
@@ -107,6 +118,7 @@ func (t *defaultPolicyTracker) updateANP(policy *policyinfo.ApplicationNetworkPo
 
 func (t *defaultPolicyTracker) removeANP(policy *policyinfo.ApplicationNetworkPolicy) {
 	t.logger.V(1).Info("remove ANP from tracking", "policy", k8s.NamespacedName(policy))
+	t.anpPodSelectors.delete(policy.Namespace, policy.Name)
 	t.namespacedANP.Delete(k8s.NamespacedName(policy))
 	t.egressRulesANP.Delete(k8s.NamespacedName(policy))
 }
@@ -133,28 +145,13 @@ func (t *defaultPolicyTracker) containsANPEgressRules(policy *policyinfo.Applica
 	return len(policy.Spec.Egress) > 0
 }
 
-// anpNamespaceSelectorPeers parses the namespaceSelector peers of an ANP.
-func (t *defaultPolicyTracker) anpNamespaceSelectorPeers(
-	policy *policyinfo.ApplicationNetworkPolicy) []NamespaceSelectorPeer {
-	var peers []NamespaceSelectorPeer
-	for _, ingRule := range policy.Spec.Ingress {
-		for _, peer := range ingRule.From {
-			peers = t.appendNamespaceSelectorPeer(peers, policy, peer.NamespaceSelector, peer.PodSelector)
-		}
-	}
-	for _, egrRule := range policy.Spec.Egress {
-		for _, peer := range egrRule.To {
-			peers = t.appendNamespaceSelectorPeer(peers, policy, peer.NamespaceSelector, peer.PodSelector)
-		}
-	}
-	return peers
-}
-
 // UpdatePolicy updates the policy tracker with the given policy
 func (t *defaultPolicyTracker) UpdatePolicy(policy *networking.NetworkPolicy) {
+	selectors := t.networkPolicyPodSelectors(policy)
+	t.npPodSelectors.store(policy.Namespace, policy.Name, selectors)
 	if t.containsNamespaceReference(policy) {
 		t.logger.V(1).Info("policy contains ns references", "policy", k8s.NamespacedName(policy))
-		t.namespacedPolicies.Store(k8s.NamespacedName(policy), t.namespaceSelectorPeers(policy))
+		t.namespacedPolicies.Store(k8s.NamespacedName(policy), selectors.NamespacePeers)
 	} else {
 		t.logger.V(1).Info("no ns references, remove tracking", "policy", k8s.NamespacedName(policy))
 		t.namespacedPolicies.Delete(k8s.NamespacedName(policy))
@@ -171,6 +168,7 @@ func (t *defaultPolicyTracker) UpdatePolicy(policy *networking.NetworkPolicy) {
 // RemovePolicy removes the given policy from the policy tracker during deletion
 func (t *defaultPolicyTracker) RemovePolicy(policy *networking.NetworkPolicy) {
 	t.logger.V(1).Info("remove from tracking", "policy", k8s.NamespacedName(policy))
+	t.npPodSelectors.delete(policy.Namespace, policy.Name)
 	t.namespacedPolicies.Delete(k8s.NamespacedName(policy))
 	t.egressRulesPolicies.Delete(k8s.NamespacedName(policy))
 }
@@ -196,20 +194,69 @@ func loadNamespaceSelectorPeers(m *sync.Map, ref types.NamespacedName) ([]Namesp
 	return peers, ok
 }
 
-// namespaceSelectorPeers parses the namespaceSelector peers of a NetworkPolicy.
-func (t *defaultPolicyTracker) namespaceSelectorPeers(policy *networking.NetworkPolicy) []NamespaceSelectorPeer {
-	var peers []NamespaceSelectorPeer
+// networkPolicyPodSelectors parses a NetworkPolicy's pod selector and its ingress and egress peers. Its
+// NamespacePeers are also the namespaceSelector peers the cross-namespace pod path matches.
+func (t *defaultPolicyTracker) networkPolicyPodSelectors(policy *networking.NetworkPolicy) *PodSelectors {
+	selectors := t.newPodSelectors(policy, &policy.Spec.PodSelector)
 	for _, ingRule := range policy.Spec.Ingress {
 		for _, peer := range ingRule.From {
-			peers = t.appendNamespaceSelectorPeer(peers, policy, peer.NamespaceSelector, peer.PodSelector)
+			t.addPodSelectorPeer(selectors, policy, peer.NamespaceSelector, peer.PodSelector)
 		}
 	}
 	for _, egrRule := range policy.Spec.Egress {
 		for _, peer := range egrRule.To {
-			peers = t.appendNamespaceSelectorPeer(peers, policy, peer.NamespaceSelector, peer.PodSelector)
+			t.addPodSelectorPeer(selectors, policy, peer.NamespaceSelector, peer.PodSelector)
 		}
 	}
-	return peers
+	return selectors
+}
+
+// applicationNetworkPolicyPodSelectors is networkPolicyPodSelectors for an ApplicationNetworkPolicy.
+func (t *defaultPolicyTracker) applicationNetworkPolicyPodSelectors(policy *policyinfo.ApplicationNetworkPolicy) *PodSelectors {
+	selectors := t.newPodSelectors(policy, &policy.Spec.PodSelector)
+	for _, ingRule := range policy.Spec.Ingress {
+		for _, peer := range ingRule.From {
+			t.addPodSelectorPeer(selectors, policy, peer.NamespaceSelector, peer.PodSelector)
+		}
+	}
+	for _, egrRule := range policy.Spec.Egress {
+		for _, peer := range egrRule.To {
+			t.addPodSelectorPeer(selectors, policy, peer.NamespaceSelector, peer.PodSelector)
+		}
+	}
+	return selectors
+}
+
+// newPodSelectors returns the PodSelectors of a policy with the given pod selector and no peers yet. A pod selector
+// that does not parse selects no pod, as before.
+func (t *defaultPolicyTracker) newPodSelectors(policy client.Object, podSelector *metav1.LabelSelector) *PodSelectors {
+	self, err := metav1.LabelSelectorAsSelector(podSelector)
+	if err != nil {
+		t.logger.Info("Unable to get pod label selector from policy", "policy", k8s.NamespacedName(policy), "err", err)
+		self = nil
+	}
+	return &PodSelectors{Self: self}
+}
+
+// addPodSelectorPeer adds a peer to the policy's PodSelectors. A peer with a namespaceSelector is a namespace peer; a
+// peer with only a podSelector selects pods in the policy's own namespace; any other peer selects no pod. A peer whose
+// selectors do not parse is left out, since it cannot select any pod.
+func (t *defaultPolicyTracker) addPodSelectorPeer(selectors *PodSelectors, policy client.Object,
+	nsSelector, podSelector *metav1.LabelSelector) {
+	if nsSelector != nil {
+		selectors.NamespacePeers = t.appendNamespaceSelectorPeer(selectors.NamespacePeers, policy, nsSelector, podSelector)
+		return
+	}
+	if podSelector == nil {
+		return
+	}
+	pod, err := metav1.LabelSelectorAsSelector(podSelector)
+	if err != nil {
+		t.logger.Info("Unable to get pod selector", "policy", k8s.NamespacedName(policy), "selector", podSelector,
+			"err", err)
+		return
+	}
+	selectors.Pods = append(selectors.Pods, pod)
 }
 
 // appendNamespaceSelectorPeer appends the peer with the given selectors if it has a namespaceSelector. A peer whose
@@ -322,4 +369,68 @@ func (t *defaultPolicyTracker) removeCNP(policy *policyinfo.ClusterNetworkPolicy
 
 func (t *defaultPolicyTracker) containsCNPEgressRules(policy *policyinfo.ClusterNetworkPolicy) bool {
 	return len(policy.Spec.Egress) > 0
+}
+
+// PodSelectors are a policy's own pod selector and its peers that can select pods in the policy's namespace, parsed
+// when the policy was last updated.
+type PodSelectors struct {
+	// Self is the policy's podSelector, or nil if it does not parse, in which case it selects no pod.
+	Self labels.Selector
+	// Pods are the podSelectors of the peers without a namespaceSelector. They select pods in the policy's namespace.
+	Pods []labels.Selector
+	// NamespacePeers are the peers with a namespaceSelector. They select pods in any namespace they match, the
+	// policy's own included.
+	NamespacePeers []NamespaceSelectorPeer
+}
+
+// RangeNetworkPolicyPodSelectors implements PolicyTracker.
+func (t *defaultPolicyTracker) RangeNetworkPolicyPodSelectors(namespace string, fn func(name string, s *PodSelectors)) {
+	t.npPodSelectors.rangeNamespace(namespace, fn)
+}
+
+// RangeApplicationNetworkPolicyPodSelectors implements PolicyTracker.
+func (t *defaultPolicyTracker) RangeApplicationNetworkPolicyPodSelectors(namespace string,
+	fn func(name string, s *PodSelectors)) {
+	t.anpPodSelectors.rangeNamespace(namespace, fn)
+}
+
+// podSelectorIndex keeps the PodSelectors of the policies of one kind, by namespace and name. Its zero value is ready
+// to use.
+type podSelectorIndex struct {
+	mu          sync.RWMutex
+	byNamespace map[string]map[string]*PodSelectors
+}
+
+func (x *podSelectorIndex) store(namespace, name string, s *PodSelectors) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.byNamespace == nil {
+		x.byNamespace = map[string]map[string]*PodSelectors{}
+	}
+	policies := x.byNamespace[namespace]
+	if policies == nil {
+		policies = map[string]*PodSelectors{}
+		x.byNamespace[namespace] = policies
+	}
+	policies[name] = s
+}
+
+func (x *podSelectorIndex) delete(namespace, name string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	policies := x.byNamespace[namespace]
+	delete(policies, name)
+	if len(policies) == 0 {
+		delete(x.byNamespace, namespace)
+	}
+}
+
+// rangeNamespace calls fn for each policy in namespace while holding the read lock, so fn must not call back into
+// the tracker.
+func (x *podSelectorIndex) rangeNamespace(namespace string, fn func(name string, s *PodSelectors)) {
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	for name, s := range x.byNamespace[namespace] {
+		fn(name, s)
+	}
 }
