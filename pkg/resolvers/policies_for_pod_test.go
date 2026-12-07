@@ -1251,12 +1251,6 @@ func TestPolicyReferenceResolver_isPodLabelMatchPeer(t *testing.T) {
 }
 
 func TestPolicyReferenceResolver_GetReferredClusterPoliciesForPod(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	mockClient := mock_client.NewMockClient(ctrl)
-	nullLogger := logr.New(logr.Discard().GetSink())
-
 	cnp1 := &policyinfo.ClusterNetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "cnp1"},
 		Spec: policyinfo.ClusterNetworkPolicySpec{
@@ -1276,21 +1270,9 @@ func TestPolicyReferenceResolver_GetReferredClusterPoliciesForPod(t *testing.T) 
 			},
 		},
 	}
-
-	cnpList := &policyinfo.ClusterNetworkPolicyList{
-		Items: []policyinfo.ClusterNetworkPolicy{*cnp1, *cnp2},
-	}
-
-	mockClient.EXPECT().List(gomock.Any(), gomock.Any(), client.UnsafeDisableDeepCopy).DoAndReturn(
-		func(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-			list.(*policyinfo.ClusterNetworkPolicyList).Items = cnpList.Items
-			return nil
-		})
-
-	resolver := &defaultPolicyReferenceResolver{
-		k8sClient: mockClient,
-		logger:    nullLogger,
-	}
+	resolver, tracker := newFakePolicyReferenceResolver(t, interceptor.Funcs{}, namespaceWithLabels("default", nil), cnp1, cnp2)
+	tracker.UpdateGenericPolicy(cnp1)
+	tracker.UpdateGenericPolicy(cnp2)
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{

@@ -7,6 +7,8 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -82,24 +84,71 @@ func (r *defaultPolicyReferenceResolver) GetReferredApplicationNetworkPoliciesFo
 }
 
 // GetReferredClusterPoliciesForPod returns the cluster network policies that might be affected by pod changes.
+//
+// It returns the CNPs whose subject or a peer selects the pod, or the pod before the update when podOld is set, with
+// the selectors the policy tracker parsed. A CNP the tracker has not seen yet is returned too, and every CNP is
+// returned if the pod's namespace cannot be read, as before this filtering.
 func (r *defaultPolicyReferenceResolver) GetReferredClusterPoliciesForPod(ctx context.Context, pod *corev1.Pod, podOld *corev1.Pod) ([]policyinfo.ClusterNetworkPolicy, error) {
-	// For CNP, any pod change could affect cluster policies, so return all CNPs
-	// this could be optimized to only return CNPs that actually select this pod
 	cnpList := &policyinfo.ClusterNetworkPolicyList{}
 	if err := r.k8sClient.List(ctx, cnpList, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, err
 	}
-	return cnpList.Items, nil
+	var (
+		referred []policyinfo.ClusterNetworkPolicy
+		nsLabels labels.Set
+		nsLoaded bool
+	)
+	for i := range cnpList.Items {
+		cnp := &cnpList.Items[i]
+		peers, ok := r.policyTracker.GetClusterNetworkPolicySelectors(cnp.Name)
+		if !ok {
+			referred = append(referred, *cnp)
+			continue
+		}
+		if !nsLoaded {
+			ns := &corev1.Namespace{}
+			if err := r.k8sClient.Get(ctx, types.NamespacedName{Name: pod.Namespace}, ns, client.UnsafeDisableDeepCopy); err != nil {
+				r.logger.Info("Unable to get namespace, queueing every ClusterNetworkPolicy", "ns", pod.Namespace, "err", err)
+				return cnpList.Items, nil
+			}
+			nsLabels, nsLoaded = labels.Set(ns.Labels), true
+		}
+		if peersSelectPod(peers, nsLabels, pod, podOld) {
+			referred = append(referred, *cnp)
+		}
+	}
+	return referred, nil
 }
 
 // GetReferredClusterPoliciesForNamespace returns the cluster network policies that might be affected by namespace changes.
+//
+// It returns the CNPs with a namespace selector, in their subject or a peer, that selects the namespace before or
+// after the update. Pod selectors are not checked, since a namespace change can bring any of its pods in or out. A
+// CNP the tracker has not seen yet is returned too.
 func (r *defaultPolicyReferenceResolver) GetReferredClusterPoliciesForNamespace(ctx context.Context, ns *corev1.Namespace, nsOld *corev1.Namespace) ([]policyinfo.ClusterNetworkPolicy, error) {
-	// For CNP, namespace changes could affect cluster policies, so return all CNPs
 	cnpList := &policyinfo.ClusterNetworkPolicyList{}
 	if err := r.k8sClient.List(ctx, cnpList, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, err
 	}
-	return cnpList.Items, nil
+	var referred []policyinfo.ClusterNetworkPolicy
+	for i := range cnpList.Items {
+		cnp := &cnpList.Items[i]
+		peers, ok := r.policyTracker.GetClusterNetworkPolicySelectors(cnp.Name)
+		if !ok || peersSelectNamespace(peers, ns, nsOld) {
+			referred = append(referred, *cnp)
+		}
+	}
+	return referred, nil
+}
+
+// peersSelectNamespace reports whether any of the peers' namespace selectors selects ns, or nsOld when it is set.
+func peersSelectNamespace(peers []NamespaceSelectorPeer, ns, nsOld *corev1.Namespace) bool {
+	for _, peer := range peers {
+		if peer.Namespace.Matches(labels.Set(ns.Labels)) || (nsOld != nil && peer.Namespace.Matches(labels.Set(nsOld.Labels))) {
+			return true
+		}
+	}
+	return false
 }
 
 // GetReferredClusterPoliciesForService returns the cluster network policies that might be affected by service changes.
