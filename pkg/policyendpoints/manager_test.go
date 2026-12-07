@@ -1920,3 +1920,121 @@ func TestComputeClusterPolicyEndpoints_AllPortsRuleIsStable(t *testing.T) {
 		})
 	}
 }
+
+// stubGroupsResolver returns fixed ingress entries as one target group.
+type stubGroupsResolver struct{ ingress []policyinfo.EndpointInfo }
+
+func (s stubGroupsResolver) Resolve(context.Context, *networking.NetworkPolicy) ([]policyinfo.EndpointInfo,
+	[]policyinfo.EndpointInfo, []policyinfo.PodEndpoint, error) {
+	return s.ingress, nil, nil, nil
+}
+
+func (s stubGroupsResolver) ResolveGroups(context.Context, *networking.NetworkPolicy) ([]resolvers.IngressGroup,
+	[]policyinfo.EndpointInfo, []policyinfo.EndpointInfo, error) {
+	return []resolvers.IngressGroup{{Ingress: s.ingress}}, nil, nil, nil
+}
+
+// Reconcile issues its writes one at a time, and a node can apply the policy between any two. These
+// cases move part of a merged entry for a peer allowed on 80 and 443 to another object, and check
+// after every API call that the peer is still allowed on both. Each depends on a different ordering:
+// refilled objects patched before shrinking ones, creates before updates, and deletes last.
+func TestReconcile_KeepsAMovedPortAllowedAfterEveryWrite(t *testing.T) {
+	ports := func(ps ...int32) []policyinfo.Port {
+		var out []policyinfo.Port
+		for _, p := range ps {
+			out = append(out, tcpPort(p))
+		}
+		return out
+	}
+	unchanged := policyinfo.EndpointInfo{CIDR: "10.9.0.2", Ports: ports(80)}
+	merged := policyinfo.EndpointInfo{CIDR: "10.9.0.1", Ports: ports(80, 443)}
+	obsolete := policyinfo.EndpointInfo{CIDR: "10.9.0.9", Ports: ports(80)}
+	desired := []policyinfo.EndpointInfo{unchanged, {CIDR: "10.9.0.1", Ports: ports(80)}, {CIDR: "10.9.0.1", Ports: ports(443)}}
+
+	for _, tc := range []struct {
+		name      string
+		chunkSize int
+		stored    map[string][]policyinfo.EndpointInfo
+		wantCalls []string
+	}{
+		{"into a refilled object", 2,
+			map[string][]policyinfo.EndpointInfo{"pe-a": {unchanged, merged}, "pe-b": {obsolete}},
+			[]string{"patch pe-b", "patch pe-a"}},
+		{"into a created object", 2,
+			map[string][]policyinfo.EndpointInfo{"pe-a": {unchanged, merged}},
+			[]string{"create created-1", "patch pe-a"}},
+		{"out of an object that is deleted", 3,
+			map[string][]policyinfo.EndpointInfo{"pe-a": {unchanged, obsolete}, "pe-b": {merged}},
+			[]string{"patch pe-a", "delete pe-b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockClient := mock_client.NewMockClient(ctrl)
+			m := &policyEndpointsManager{k8sClient: mockClient, endpointsResolver: stubGroupsResolver{ingress: desired},
+				endpointChunkSize: tc.chunkSize, logger: logr.Discard()}
+
+			store := map[string]policyinfo.PolicyEndpoint{}
+			for name, ingress := range tc.stored {
+				pe := m.newPolicyEndpoint(writeTestNPMetadata, ingress, nil, nil)
+				pe.Name = name
+				store[name] = pe
+			}
+			var calls []string
+			check := func(call string) {
+				calls = append(calls, call)
+				var stored []policyinfo.EndpointInfo
+				for _, pe := range store {
+					stored = append(stored, pe.Spec.Ingress...)
+				}
+				assert.Equal(t, []string{"TCP/443/nil", "TCP/80/nil"}, peerSet(stored)["10.9.0.1"], "after %s", call)
+			}
+
+			mockClient.EXPECT().List(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+					l := list.(*policyinfo.PolicyEndpointList)
+					names := make([]string, 0, len(store))
+					for name := range store {
+						names = append(names, name)
+					}
+					sort.Strings(names)
+					for _, name := range names {
+						pe := store[name]
+						l.Items = append(l.Items, *pe.DeepCopy())
+					}
+					return nil
+				})
+			mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+					pe := store[key.Name]
+					*obj.(*policyinfo.PolicyEndpoint) = *pe.DeepCopy()
+					return nil
+				}).AnyTimes()
+			created := 0
+			mockClient.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
+					pe := obj.(*policyinfo.PolicyEndpoint)
+					created++
+					pe.Name = fmt.Sprintf("created-%d", created)
+					store[pe.Name] = *pe.DeepCopy()
+					check("create " + pe.Name)
+					return nil
+				}).AnyTimes()
+			mockClient.EXPECT().Patch(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+					pe := obj.(*policyinfo.PolicyEndpoint)
+					store[pe.Name] = *pe.DeepCopy()
+					check("patch " + pe.Name)
+					return nil
+				}).AnyTimes()
+			mockClient.EXPECT().Delete(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, obj client.Object, _ ...client.DeleteOption) error {
+					delete(store, obj.GetName())
+					check("delete " + obj.GetName())
+					return nil
+				}).AnyTimes()
+
+			assert.NoError(t, m.Reconcile(context.Background(), writeTestNP))
+			assert.Equal(t, tc.wantCalls, calls)
+		})
+	}
+}
