@@ -296,3 +296,9 @@ func Test_policyReconciler_cleanupClusterNetworkPolicy(t *testing.T) {
 	assert.True(t, mockPolicyEndpointsManager.cleanupCNPCalled)
 	assert.True(t, mockFinalizerManager.removeFinalizersCalled)
 }
+
+func (m *mockPolicyTracker) RangeNetworkPolicyPodSelectors(string, func(string, *resolvers.PodSelectors)) {
+}
+
+func (m *mockPolicyTracker) RangeApplicationNetworkPolicyPodSelectors(string, func(string, *resolvers.PodSelectors)) {
+}
