@@ -4,12 +4,16 @@ import (
 	"context"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	policyinfo "github.com/aws/amazon-network-policy-controller-k8s/api/v1alpha1"
@@ -93,43 +97,37 @@ func Test_convertApplicationNetworkPolicyToNetworkPolicy(t *testing.T) {
 	assert.Equal(t, "10.0.0.0/8", np.Spec.Egress[0].To[0].IPBlock.CIDR)
 }
 
-func TestApplicationNetworkPolicyEndpointsResolver_PortsOnlyEgressAllowsAllDestinations(t *testing.T) {
-	protocol := corev1.ProtocolUDP
-	port := intstr.FromInt(53)
+func Test_ResolveApplicationNetworkPolicy_portsOnlyEgress(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	resolver := NewApplicationNetworkPolicyEndpointsResolver(fake.NewClientBuilder().WithScheme(scheme).Build(), logr.Discard())
+
+	udp, tcp := corev1.ProtocolUDP, corev1.ProtocolTCP
+	port53, port443 := intstr.FromInt(53), intstr.FromInt(443)
 	anp := &policyinfo.ApplicationNetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "dns-only", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "ports-only-egress", Namespace: "default"},
 		Spec: policyinfo.ApplicationNetworkPolicySpec{
 			PolicyTypes: []networking.PolicyType{networking.PolicyTypeEgress},
-			Egress: []policyinfo.ApplicationNetworkPolicyEgressRule{{
-				Ports: []networking.NetworkPolicyPort{{Protocol: &protocol, Port: &port}},
-			}},
+			Egress: []policyinfo.ApplicationNetworkPolicyEgressRule{
+				// Omitted "to" means all destinations.
+				{Ports: []networking.NetworkPolicyPort{{Protocol: &udp, Port: &port53}}},
+				{
+					To:    []policyinfo.ApplicationNetworkPolicyPeer{{DomainNames: []policyinfo.DomainName{"example.com"}}},
+					Ports: []networking.NetworkPolicyPort{{Protocol: &tcp, Port: &port443}},
+				},
+			},
 		},
 	}
-	baseResolver := &mockEndpointsResolver{
-		mockResolve: func(_ context.Context, policy *networking.NetworkPolicy) ([]policyinfo.EndpointInfo, []policyinfo.EndpointInfo, []policyinfo.PodEndpoint, error) {
-			if len(policy.Spec.Egress) == 0 {
-				return nil, nil, nil, nil
-			}
-
-			assert.Len(t, policy.Spec.Egress, 1)
-			assert.Nil(t, policy.Spec.Egress[0].To)
-			assert.Equal(t, anp.Spec.Egress[0].Ports, policy.Spec.Egress[0].Ports)
-			return nil, []policyinfo.EndpointInfo{
-				{CIDR: "0.0.0.0/0", Ports: []policyinfo.Port{{Protocol: &protocol, Port: func() *int32 { value := int32(53); return &value }()}}},
-				{CIDR: "::/0", Ports: []policyinfo.Port{{Protocol: &protocol, Port: func() *int32 { value := int32(53); return &value }()}}},
-			}, nil, nil
-		},
-	}
-	resolver := &applicationNetworkPolicyEndpointsResolver{baseResolver: baseResolver}
 
 	_, egress, _, err := resolver.ResolveApplicationNetworkPolicy(context.Background(), anp)
 
 	assert.NoError(t, err)
-	assert.Len(t, egress, 2)
-	assert.Equal(t, policyinfo.NetworkAddress("0.0.0.0/0"), egress[0].CIDR)
-	assert.Equal(t, policyinfo.NetworkAddress("::/0"), egress[1].CIDR)
-	assert.Equal(t, int32(53), *egress[0].Ports[0].Port)
-	assert.Equal(t, protocol, *egress[0].Ports[0].Protocol)
+	dns := []policyinfo.Port{{Protocol: &udp, Port: ptr.To[int32](53)}}
+	assert.Equal(t, []policyinfo.EndpointInfo{
+		{CIDR: "0.0.0.0/0", Ports: dns},
+		{CIDR: "::/0", Ports: dns},
+		{DomainName: "example.com", Ports: []policyinfo.Port{{Protocol: &tcp, Port: ptr.To[int32](443)}}},
+	}, egress)
 }
 
 func Test_applicationNetworkPolicyEndpointsResolver_ResolveApplicationNetworkPolicy(t *testing.T) {
