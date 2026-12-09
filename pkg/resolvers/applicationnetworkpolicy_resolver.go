@@ -72,9 +72,17 @@ func (r *applicationNetworkPolicyEndpointsResolver) convertApplicationNetworkPol
 }
 
 func (r *applicationNetworkPolicyEndpointsResolver) convertApplicationNetworkPolicyToNetworkPolicy(applicationNetworkPolicy *policyinfo.ApplicationNetworkPolicy) *networking.NetworkPolicy {
-	// Convert ANP egress rules to standard NetworkPolicy egress rules (CIDR only)
+	// Convert non-FQDN ANP egress rules to standard NetworkPolicy egress rules
 	var egressRules []networking.NetworkPolicyEgressRule
 	for _, rule := range applicationNetworkPolicy.Spec.Egress {
+		// Omitted "to" means all destinations; the base resolver reads nil To the same way.
+		if len(rule.To) == 0 {
+			egressRules = append(egressRules, networking.NetworkPolicyEgressRule{
+				Ports: rule.Ports,
+			})
+			continue
+		}
+
 		var networkPolicyPeers []networking.NetworkPolicyPeer
 		for _, peer := range rule.To {
 			// Only include peers that don't have domain names (CIDR/pod/namespace selectors only)
@@ -111,23 +119,9 @@ func (r *applicationNetworkPolicyEndpointsResolver) convertApplicationNetworkPol
 func (r *applicationNetworkPolicyEndpointsResolver) computeApplicationNetworkPolicyEgressEndpoints(ctx context.Context, applicationNetworkPolicy *policyinfo.ApplicationNetworkPolicy) ([]policyinfo.EndpointInfo, error) {
 	var egressEndpoints []policyinfo.EndpointInfo
 
-	// Check if we have CIDR-based egress rules
-	hasCIDREgress := false
-	for _, rule := range applicationNetworkPolicy.Spec.Egress {
-		for _, peer := range rule.To {
-			if len(peer.DomainNames) == 0 {
-				hasCIDREgress = true
-				break
-			}
-		}
-		if hasCIDREgress {
-			break
-		}
-	}
-
-	// If we have CIDR egress rules, use baseResolver
-	if hasCIDREgress {
-		networkPolicyWithEgress := r.convertApplicationNetworkPolicyToNetworkPolicy(applicationNetworkPolicy)
+	// Non-FQDN egress rules (CIDR, selectors, all destinations) go through the base resolver.
+	networkPolicyWithEgress := r.convertApplicationNetworkPolicyToNetworkPolicy(applicationNetworkPolicy)
+	if len(networkPolicyWithEgress.Spec.Egress) > 0 {
 		_, cidrEgressEndpoints, _, err := r.baseResolver.Resolve(ctx, networkPolicyWithEgress)
 		if err != nil {
 			return nil, err

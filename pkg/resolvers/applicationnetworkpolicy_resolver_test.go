@@ -4,12 +4,16 @@ import (
 	"context"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	policyinfo "github.com/aws/amazon-network-policy-controller-k8s/api/v1alpha1"
@@ -91,6 +95,39 @@ func Test_convertApplicationNetworkPolicyToNetworkPolicy(t *testing.T) {
 	// Should only have CIDR-based egress rules, FQDN rules filtered out
 	assert.Equal(t, 1, len(np.Spec.Egress))
 	assert.Equal(t, "10.0.0.0/8", np.Spec.Egress[0].To[0].IPBlock.CIDR)
+}
+
+func Test_ResolveApplicationNetworkPolicy_portsOnlyEgress(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	resolver := NewApplicationNetworkPolicyEndpointsResolver(fake.NewClientBuilder().WithScheme(scheme).Build(), logr.Discard())
+
+	udp, tcp := corev1.ProtocolUDP, corev1.ProtocolTCP
+	port53, port443 := intstr.FromInt(53), intstr.FromInt(443)
+	anp := &policyinfo.ApplicationNetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "ports-only-egress", Namespace: "default"},
+		Spec: policyinfo.ApplicationNetworkPolicySpec{
+			PolicyTypes: []networking.PolicyType{networking.PolicyTypeEgress},
+			Egress: []policyinfo.ApplicationNetworkPolicyEgressRule{
+				// Omitted "to" means all destinations.
+				{Ports: []networking.NetworkPolicyPort{{Protocol: &udp, Port: &port53}}},
+				{
+					To:    []policyinfo.ApplicationNetworkPolicyPeer{{DomainNames: []policyinfo.DomainName{"example.com"}}},
+					Ports: []networking.NetworkPolicyPort{{Protocol: &tcp, Port: &port443}},
+				},
+			},
+		},
+	}
+
+	_, egress, _, err := resolver.ResolveApplicationNetworkPolicy(context.Background(), anp)
+
+	assert.NoError(t, err)
+	dns := []policyinfo.Port{{Protocol: &udp, Port: ptr.To[int32](53)}}
+	assert.Equal(t, []policyinfo.EndpointInfo{
+		{CIDR: "0.0.0.0/0", Ports: dns},
+		{CIDR: "::/0", Ports: dns},
+		{DomainName: "example.com", Ports: []policyinfo.Port{{Protocol: &tcp, Port: ptr.To[int32](443)}}},
+	}, egress)
 }
 
 func Test_applicationNetworkPolicyEndpointsResolver_ResolveApplicationNetworkPolicy(t *testing.T) {
