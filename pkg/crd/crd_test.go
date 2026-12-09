@@ -48,7 +48,7 @@ func Test_decodeCRDs(t *testing.T) {
 	g.Expect(crds[0].Spec.Names.Kind).To(Equal("ApplicationNetworkPolicy"))
 }
 
-func TestApplicationNetworkPolicyDomainNamePatternRejectsNonLettersFromASCIIGap(t *testing.T) {
+func Test_domainNamePatternRejectsASCIIGapCharacters(t *testing.T) {
 	g := NewWithT(t)
 	crds, err := decodeCRDs()
 	g.Expect(err).ToNot(HaveOccurred())
