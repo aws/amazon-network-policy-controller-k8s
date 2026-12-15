@@ -107,7 +107,7 @@ func (m *policyEndpointsManager) Reconcile(ctx context.Context, policy *networki
 	if err != nil {
 		return err
 	}
-	metrics.SetPolicyTargetGroups(k8s.NamespacedName(policy), len(ingressGroups))
+	metrics.SetPolicyTargetGroups(kindNetworkPolicy, k8s.NamespacedName(policy), len(ingressGroups))
 
 	policyEndpointList := &policyinfo.PolicyEndpointList{}
 	if err := m.k8sClient.List(ctx, policyEndpointList,
@@ -185,7 +185,7 @@ func (m *policyEndpointsManager) Cleanup(ctx context.Context, policy *networking
 		}
 		m.logger.Info("Deleted policy endpoint", "id", k8s.NamespacedName(&policyEndpoint))
 	}
-	metrics.ForgetPolicyTargetGroups(k8s.NamespacedName(policy))
+	metrics.ForgetPolicyTargetGroups(kindNetworkPolicy, k8s.NamespacedName(policy))
 	return nil
 }
 
@@ -196,6 +196,7 @@ func (m *policyEndpointsManager) ReconcileANP(ctx context.Context, anp *policyin
 	if err != nil {
 		return err
 	}
+	metrics.SetPolicyTargetGroups(kindApplicationNetworkPolicy, k8s.NamespacedName(anp), len(ingressGroups))
 
 	policyEndpointList := &policyinfo.PolicyEndpointList{}
 	if err := m.k8sClient.List(ctx, policyEndpointList,
@@ -273,6 +274,7 @@ func (m *policyEndpointsManager) CleanupANP(ctx context.Context, anp *policyinfo
 		}
 		m.logger.Info("Deleted ANP policy endpoint", "id", k8s.NamespacedName(&policyEndpoint))
 	}
+	metrics.ForgetPolicyTargetGroups(kindApplicationNetworkPolicy, k8s.NamespacedName(anp))
 	return nil
 }
 
@@ -851,6 +853,7 @@ func (m *policyEndpointsManager) ReconcileCNP(ctx context.Context, cnp *policyin
 	if err != nil {
 		return err
 	}
+	metrics.SetPolicyTargetGroups(kindClusterNetworkPolicy, k8s.NamespacedName(cnp), len(ingressGroups))
 
 	// List existing ClusterPolicyEndpoints for this CNP
 	clusterPolicyEndpointList := &policyinfo.ClusterPolicyEndpointList{}
@@ -930,6 +933,7 @@ func (m *policyEndpointsManager) CleanupCNP(ctx context.Context, cnp *policyinfo
 		}
 		m.logger.Info("Cleaned up cluster policy endpoint", "name", cpe.Name)
 	}
+	metrics.ForgetPolicyTargetGroups(kindClusterNetworkPolicy, k8s.NamespacedName(cnp))
 	return nil
 }
 
