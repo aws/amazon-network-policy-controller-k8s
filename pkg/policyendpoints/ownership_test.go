@@ -7,6 +7,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -46,11 +47,20 @@ func (stubEndpointsResolver) ResolveGroups(context.Context, *networking.NetworkP
 	return []resolvers.IngressGroup{{Ingress: testRule, PodEndpoints: testPods}}, nil, nil, nil
 }
 
+func (stubEndpointsResolver) ResolvePodPorts(corev1.Pod, []networking.NetworkPolicyPort) []policyinfo.Port {
+	return nil
+}
+
 type stubANPResolver struct{}
 
 func (stubANPResolver) ResolveApplicationNetworkPolicy(context.Context, *policyinfo.ApplicationNetworkPolicy) (
 	[]policyinfo.EndpointInfo, []policyinfo.EndpointInfo, []policyinfo.PodEndpoint, error) {
 	return testRule, nil, testPods, nil
+}
+
+func (stubANPResolver) ResolveApplicationNetworkPolicyGroups(context.Context, *policyinfo.ApplicationNetworkPolicy) (
+	[]resolvers.IngressGroup, []policyinfo.EndpointInfo, []policyinfo.EndpointInfo, error) {
+	return []resolvers.IngressGroup{{Ingress: testRule, PodEndpoints: testPods}}, nil, nil, nil
 }
 
 // opRecorder records mutating calls in order, e.g. "create:new-policy-uid" or "delete:base-old".

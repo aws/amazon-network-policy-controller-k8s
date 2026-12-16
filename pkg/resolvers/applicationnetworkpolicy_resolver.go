@@ -13,8 +13,18 @@ import (
 )
 
 type ApplicationNetworkPolicyEndpointsResolver interface {
-	// ResolveApplicationNetworkPolicy returns the resolved endpoints for the given ApplicationNetworkPolicy
+	// ResolveApplicationNetworkPolicy returns the resolved endpoints for the given
+	// ApplicationNetworkPolicy as one flat ingress list. Its named ingress ports are merged
+	// across the selected pods, so a caller that applies the result to every selected pod allows
+	// a pod ports it does not serve; ResolveApplicationNetworkPolicyGroups is what the manager uses.
 	ResolveApplicationNetworkPolicy(ctx context.Context, applicationNetworkPolicy *policyinfo.ApplicationNetworkPolicy) ([]policyinfo.EndpointInfo, []policyinfo.EndpointInfo, []policyinfo.PodEndpoint, error)
+
+	// ResolveApplicationNetworkPolicyGroups is ResolveApplicationNetworkPolicy with the ingress
+	// rules and selected pods partitioned by the ports each pod resolved. The second return holds
+	// the ingress rules that do not vary by pod, and the third the egress rules, both of which
+	// apply to every selected pod.
+	ResolveApplicationNetworkPolicyGroups(ctx context.Context, applicationNetworkPolicy *policyinfo.ApplicationNetworkPolicy) ([]IngressGroup,
+		[]policyinfo.EndpointInfo, []policyinfo.EndpointInfo, error)
 }
 
 // NewApplicationNetworkPolicyEndpointsResolver constructs a new applicationNetworkPolicyEndpointsResolver
@@ -54,6 +64,34 @@ func (r *applicationNetworkPolicyEndpointsResolver) ResolveApplicationNetworkPol
 	r.logger.Info("Resolved ApplicationNetworkPolicy endpoints", "policy", k8s.NamespacedName(applicationNetworkPolicy), "ingress", len(ingressEndpoints), "egress", len(egressEndpoints), "pod selector endpoints", len(podSelectorEndpoints))
 
 	return ingressEndpoints, egressEndpoints, podSelectorEndpoints, nil
+}
+
+// ResolveApplicationNetworkPolicyGroups partitions the ApplicationNetworkPolicy's ingress rules
+// and selected pods by the ports each pod resolved, so a named ingress port that resolves
+// differently across the selected pods no longer grants every pod every resolved number.
+// Egress keeps its own resolution path (CIDR and FQDN), unaffected by this grouping.
+func (r *applicationNetworkPolicyEndpointsResolver) ResolveApplicationNetworkPolicyGroups(ctx context.Context,
+	applicationNetworkPolicy *policyinfo.ApplicationNetworkPolicy) ([]IngressGroup, []policyinfo.EndpointInfo,
+	[]policyinfo.EndpointInfo, error) {
+	networkPolicy := r.convertApplicationNetworkPolicyToNetworkPolicyWithNoEgress(applicationNetworkPolicy)
+
+	// The converted policy carries no egress, so the base resolver's egress return is always
+	// empty; ANP's own egress (CIDR and FQDN) is resolved separately below, as it already is
+	// for the ungrouped path.
+	groups, sharedIngress, _, err := r.baseResolver.ResolveGroups(ctx, networkPolicy)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	egressEndpoints, err := r.computeApplicationNetworkPolicyEgressEndpoints(ctx, applicationNetworkPolicy)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	r.logger.Info("Resolved ApplicationNetworkPolicy endpoint groups", "policy", k8s.NamespacedName(applicationNetworkPolicy),
+		"groups", len(groups), "egress", len(egressEndpoints))
+
+	return groups, sharedIngress, egressEndpoints, nil
 }
 
 func (r *applicationNetworkPolicyEndpointsResolver) convertApplicationNetworkPolicyToNetworkPolicyWithNoEgress(applicationNetworkPolicy *policyinfo.ApplicationNetworkPolicy) *networking.NetworkPolicy {
