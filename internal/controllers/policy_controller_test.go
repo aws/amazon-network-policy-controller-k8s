@@ -296,3 +296,7 @@ func Test_policyReconciler_cleanupClusterNetworkPolicy(t *testing.T) {
 	assert.True(t, mockPolicyEndpointsManager.cleanupCNPCalled)
 	assert.True(t, mockFinalizerManager.removeFinalizersCalled)
 }
+
+func (m *mockPolicyTracker) GetClusterNetworkPolicySelectors(string) ([]resolvers.NamespaceSelectorPeer, bool) {
+	return nil, false
+}

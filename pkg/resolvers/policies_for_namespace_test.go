@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	policyinfo "github.com/aws/amazon-network-policy-controller-k8s/api/v1alpha1"
@@ -572,11 +573,6 @@ func TestDefaultNamespaceUtils_isNamespaceReferredInPolicy(t *testing.T) {
 }
 
 func TestPolicyReferenceResolver_GetReferredClusterPoliciesForNamespace(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	mockClient := mock_client.NewMockClient(ctrl)
-
 	cnp := &policyinfo.ClusterNetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-cnp"},
 		Spec: policyinfo.ClusterNetworkPolicySpec{
@@ -585,21 +581,8 @@ func TestPolicyReferenceResolver_GetReferredClusterPoliciesForNamespace(t *testi
 			},
 		},
 	}
-
-	cnpList := &policyinfo.ClusterNetworkPolicyList{
-		Items: []policyinfo.ClusterNetworkPolicy{*cnp},
-	}
-
-	mockClient.EXPECT().List(gomock.Any(), gomock.Any(), client.UnsafeDisableDeepCopy).DoAndReturn(
-		func(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-			list.(*policyinfo.ClusterNetworkPolicyList).Items = cnpList.Items
-			return nil
-		})
-
-	resolver := &defaultPolicyReferenceResolver{
-		k8sClient: mockClient,
-		logger:    logr.New(&log.NullLogSink{}),
-	}
+	resolver, tracker := newFakePolicyReferenceResolver(t, interceptor.Funcs{}, cnp)
+	tracker.UpdateGenericPolicy(cnp)
 
 	ns := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-ns"},
