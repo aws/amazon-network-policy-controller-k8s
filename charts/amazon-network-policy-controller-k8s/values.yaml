@@ -3,7 +3,7 @@ replicaCount: 2
 
 image:
   repository: 602401143452.dkr.ecr.us-east-1.amazonaws.com/eks/amazon-network-policy-controller-k8s
-  tag: v1.1.6-eksbuild.1
+  tag: v1.1.13-eksbuild.9
   pullPolicy: IfNotPresent
   override: ""
 
