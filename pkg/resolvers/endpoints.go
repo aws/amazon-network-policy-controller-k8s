@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	stderrors "errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -113,6 +114,12 @@ func (r *defaultEndpointsResolver) computeIngressEndpoints(ctx context.Context, 
 // each take their half of the rules.
 func (r *defaultEndpointsResolver) buildIngressEndpoints(ctx context.Context, policy *networking.NetworkPolicy,
 	portsFor func(int, networking.NetworkPolicyIngressRule) ([]policyinfo.Port, bool)) ([]policyinfo.EndpointInfo, error) {
+	// The apiserver defaults spec.policyTypes on admission, so a missing entry
+	// here means the direction is intentionally not enforced — skip even if
+	// spec.ingress is populated.
+	if !slices.Contains(policy.Spec.PolicyTypes, networking.PolicyTypeIngress) {
+		return nil, nil
+	}
 	var ingressEndpoints []policyinfo.EndpointInfo
 	for i, rule := range policy.Spec.Ingress {
 		resolvedPorts, include := portsFor(i, rule)
@@ -225,6 +232,9 @@ func (r *defaultEndpointsResolver) buildIPBlockEndpoint(ipBlock *networking.IPBl
 // Service ClusterIP resolution is fused into the same peer/namespace iteration to avoid
 // duplicate resolveNamespaces calls.
 func (r *defaultEndpointsResolver) computeEgressEndpoints(ctx context.Context, policy *networking.NetworkPolicy) ([]policyinfo.EndpointInfo, error) {
+	if !slices.Contains(policy.Spec.PolicyTypes, networking.PolicyTypeEgress) {
+		return nil, nil
+	}
 	var egressEndpoints []policyinfo.EndpointInfo
 	for _, rule := range policy.Spec.Egress {
 		r.logger.V(1).Info("computing egress addresses", "peers", rule.To)
