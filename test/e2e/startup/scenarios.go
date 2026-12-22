@@ -40,7 +40,11 @@ const (
 	servicePort = 8080
 	// cnpNamePrefix prefixes the names of generated ClusterNetworkPolicies.
 	cnpNamePrefix = "scale-cnp-"
+	// webPortName is a named port the kwok pods of one app resolve to webPorts in turn.
+	webPortName = "web"
 )
+
+var webPorts = [2]int32{18080, 19090}
 
 // workload describes the shape of the generated cluster. Each field exercises a different controller code path:
 //
@@ -52,6 +56,8 @@ const (
 //   - servicesPerNamespace services back the app labels that egress rules target, which makes egress resolution
 //     list services and add their ClusterIPs.
 //   - anpPercent of the policies are ApplicationNetworkPolicies, which resolve their rules twice.
+//   - namedPortPercent of the policies name a port that resolves to two numbers, splitting them into two groups.
+//   - overlapRules adds ingress rules whose ports overlap per peer, so most stored entries are merged.
 //   - cnps ClusterNetworkPolicies are evaluated for every pod, namespace, and service event in the cluster, and
 //     are resolved once per subject namespace.
 //   - ipBlocksPerPolicy adds ipBlock egress peers, which make policy objects larger without adding pod lookups.
@@ -67,6 +73,8 @@ type workload struct {
 	cnps                 int
 	ipBlocksPerPolicy    int
 	exceptsPerIPBlock    int
+	namedPortPercent     int
+	overlapRules         bool
 }
 
 // scenarios are named presets for workload. Individual NPC_SCALE_* variables override preset values.
@@ -90,9 +98,11 @@ var scenarios = map[string]workload{
 	// large-except gives every policy one ipBlock with 6,600 excepts. Run it with fewer policies, for example
 	// NPC_SCALE_POLICIES=300, because each policy object is about 100 KB.
 	"large-except": {namespaces: 1, namespaceGroups: 1, ipBlocksPerPolicy: 1, exceptsPerIPBlock: 6600},
+	// split names a port that the selected pods resolve differently, and adds overlapping rules.
+	"split": {namespaces: 50, namespaceGroups: 5, nsSelectorPercent: 10, namedPortPercent: 100, overlapRules: true},
 	// mixed combines every shape.
 	"mixed": {namespaces: 50, namespaceGroups: 5, nsSelectorPercent: 30, broadPolicies: 10, servicesPerNamespace: 5,
-		anpPercent: 20, cnps: 20, ipBlocksPerPolicy: 10},
+		anpPercent: 20, cnps: 20, ipBlocksPerPolicy: 10, namedPortPercent: 20, overlapRules: true},
 }
 
 func scenarioNames() []string {
@@ -106,9 +116,9 @@ func scenarioNames() []string {
 
 func (w workload) String() string {
 	return fmt.Sprintf("namespaces=%d namespaceGroups=%d nsSelectorPercent=%d broadPolicies=%d servicesPerNamespace=%d "+
-		"anpPercent=%d cnps=%d ipBlocksPerPolicy=%d exceptsPerIPBlock=%d", w.namespaces, w.namespaceGroups,
-		w.nsSelectorPercent, w.broadPolicies, w.servicesPerNamespace, w.anpPercent, w.cnps, w.ipBlocksPerPolicy,
-		w.exceptsPerIPBlock)
+		"anpPercent=%d cnps=%d ipBlocksPerPolicy=%d exceptsPerIPBlock=%d namedPortPercent=%d overlapRules=%t",
+		w.namespaces, w.namespaceGroups, w.nsSelectorPercent, w.broadPolicies, w.servicesPerNamespace, w.anpPercent,
+		w.cnps, w.ipBlocksPerPolicy, w.exceptsPerIPBlock, w.namedPortPercent, w.overlapRules)
 }
 
 // expectedPolicies is the number of policies of any kind the controller has to reconcile.
@@ -174,7 +184,10 @@ func newKwokPod(i int) *corev1.Pod {
 			Containers: []corev1.Container{{
 				Name:  "app",
 				Image: "registry.k8s.io/pause:3.10",
-				Ports: []corev1.ContainerPort{{ContainerPort: servicePort, Protocol: corev1.ProtocolTCP}},
+				Ports: []corev1.ContainerPort{
+					{ContainerPort: servicePort, Protocol: corev1.ProtocolTCP},
+					{Name: webPortName, ContainerPort: webPort(i), Protocol: corev1.ProtocolTCP},
+				},
 			}},
 		},
 	}
@@ -206,6 +219,33 @@ func policyPort(i int) intstr.IntOrString {
 		return intstr.FromInt32(servicePort)
 	}
 	return intstr.FromInt32(int32(8000 + i%1000))
+}
+
+// webPort alternates between the pods of one app, which differ in i / namespaces / appLabels.
+func webPort(i int) int32 {
+	return webPorts[(i/cfg.workload.namespaces/cfg.appLabels)%2]
+}
+
+func usesNamedPort(i int) bool {
+	return (i*37)%100 < cfg.workload.namedPortPercent
+}
+
+// overlapRules allows the policy's ingress peer on [q], [q, q+1, q+2] and [q+1, q+2].
+func overlapRules(i int) []networking.NetworkPolicyIngressRule {
+	if !cfg.workload.overlapRules {
+		return nil
+	}
+	q := int32(20000 + i%1000)
+	var rules []networking.NetworkPolicyIngressRule
+	for _, ps := range [][]int32{{q}, {q, q + 1, q + 2}, {q + 1, q + 2}} {
+		rule := networking.NetworkPolicyIngressRule{From: []networking.NetworkPolicyPeer{ingressPeer(i)}}
+		for _, p := range ps {
+			port := intstr.FromInt32(p)
+			rule.Ports = append(rule.Ports, networking.NetworkPolicyPort{Protocol: ptr.To(corev1.ProtocolTCP), Port: &port})
+		}
+		rules = append(rules, rule)
+	}
+	return rules
 }
 
 func usesNamespaceSelector(i int) bool {
@@ -267,7 +307,13 @@ func newPolicy(i int) client.Object {
 		Namespace: testNamespace(i),
 		Labels:    map[string]string{scaleTestLabel: "true"},
 	}
-	ingress := []networking.NetworkPolicyIngressRule{{From: []networking.NetworkPolicyPeer{ingressPeer(i)}, Ports: ports}}
+	ingressPorts := ports
+	if usesNamedPort(i) {
+		named := intstr.FromString(webPortName)
+		ingressPorts = []networking.NetworkPolicyPort{{Protocol: ptr.To(corev1.ProtocolTCP), Port: &named}}
+	}
+	ingress := append([]networking.NetworkPolicyIngressRule{{From: []networking.NetworkPolicyPeer{ingressPeer(i)}, Ports: ingressPorts}},
+		overlapRules(i)...)
 	podSelector := metav1.LabelSelector{MatchLabels: map[string]string{appLabelKey: appLabel(i)}}
 	policyTypes := []networking.PolicyType{networking.PolicyTypeIngress, networking.PolicyTypeEgress}
 

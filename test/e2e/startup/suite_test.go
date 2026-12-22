@@ -200,6 +200,8 @@ func workloadFor(name string) workload {
 	w.cnps = envIntOrDefault("NPC_SCALE_CNPS", w.cnps)
 	w.ipBlocksPerPolicy = envIntOrDefault("NPC_SCALE_IPBLOCKS_PER_POLICY", w.ipBlocksPerPolicy)
 	w.exceptsPerIPBlock = envIntOrDefault("NPC_SCALE_EXCEPTS_PER_IPBLOCK", w.exceptsPerIPBlock)
+	w.namedPortPercent = envIntOrDefault("NPC_SCALE_NAMED_PORT_PERCENT", w.namedPortPercent)
+	w.overlapRules = envOrDefault("NPC_SCALE_OVERLAP_RULES", strconv.FormatBool(w.overlapRules)) == "true"
 	Expect(w.namespaces).To(BeNumerically(">", 0), "NPC_SCALE_NAMESPACES must be positive")
 	// Each except is about 16 bytes in every policy object, so keep the total well inside etcd's limits.
 	Expect(cfg.policies*w.ipBlocksPerPolicy*w.exceptsPerIPBlock).To(BeNumerically("<=", 5_000_000),

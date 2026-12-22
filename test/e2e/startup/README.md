@@ -59,6 +59,11 @@ pod event but change no PolicyEndpoint. After `NPC_CHURN_WARMUP` it repeats the 
 It reports both sets of probe times, the churn rate reached and the leader pod's CPU. The churn and probe namespaces
 are deleted at the end of the spec even with `NPC_SCALE_KEEP_RESOURCES`, since they hold only what the spec created.
 
+### No writes on failover
+
+The last spec deletes the leader once the endpoints settle; the new leader's reconciles must write no endpoint. Needs
+two controller replicas.
+
 ### Scenarios
 
 `NPC_SCALE_SCENARIOS` lists the workload shapes to run, one after the other; each one exercises a different
@@ -77,6 +82,7 @@ namespace, service, ANP and CNP handlers. The individual `NPC_SCALE_*` variables
 | `cnp` | adds 50 ClusterNetworkPolicies |
 | `ipblock` | every policy has 50 ipBlock egress peers |
 | `large-except` | every policy has one ipBlock `0.0.0.0/0` with 6,600 `/32` excepts; run with fewer policies (see below) |
+| `split` | every policy names a port that resolves to two numbers (two target groups) and has overlapping rules; run with `NPC_STARTUP_TIMEOUT=45m`, since its ~3 objects per policy take ~25 minutes at 20 QPS |
 | `mixed` | all of the above at lower ratios |
 
 The test uses the controller deployment that is already in the cluster. It must be able to win the leader lease,
@@ -105,6 +111,8 @@ make run-startup-scale-test
 | `NPC_SCALE_CNPS` | preset | ClusterNetworkPolicies |
 | `NPC_SCALE_IPBLOCKS_PER_POLICY` | preset | ipBlock egress peers per policy |
 | `NPC_SCALE_EXCEPTS_PER_IPBLOCK` | preset | when set, every ipBlock is `0.0.0.0/0` with this many `/32` excepts |
+| `NPC_SCALE_NAMED_PORT_PERCENT` | preset | percent of policies whose ingress names a port the pods resolve differently |
+| `NPC_SCALE_OVERLAP_RULES` | preset | `true` adds ingress rules whose ports overlap for the same peers |
 | `NPC_SCALE_KEEP_RESOURCES` | `false` | skip deleting the namespace and kwok nodes afterwards |
 | `NPC_SCALE_CREATE_CONCURRENCY` | `64` | parallel create requests |
 | `NPC_SCALE_POD_CREATE_RATE` | `25` | kwok pods created per second, `0` for unlimited; keep it below the control plane's pod scheduling rate |

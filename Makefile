@@ -242,7 +242,11 @@ format:       ## Format all Go source code files.
 
 .PHONY: run-startup-scale-test
 run-startup-scale-test: ## Runs the kwok based controller startup scale test against the cluster in the current kubeconfig. See test/e2e/startup/README.md
-	go test -tags e2e -timeout 150m -v ./test/e2e/startup/... -ginkgo.v
+	go test -tags e2e -timeout 150m -v ./test/e2e/startup/... -ginkgo.v -ginkgo.timeout=150m
+
+.PHONY: run-policy-moves-test
+run-policy-moves-test: ## Runs the target group moves e2e test against the cluster in the current kubeconfig. See test/e2e/policymoves/README.md
+	go test -tags e2e -timeout 90m -v ./test/e2e/policymoves/... -ginkgo.v -ginkgo.timeout=90m
 
 run-cyclonus-test: ## Runs cyclonus tests on an existing cluster. Call with CLUSTER_NAME=<name of your cluster> to execute cyclonus test
 ifdef CLUSTER_NAME
