@@ -95,6 +95,23 @@ func (t *packTargets[T]) result() (create, update, del []T) {
 	return t.created, update, del
 }
 
+// changedUpdates is how many of result's updates change their object: the refilled ones and the
+// modified ones being written, which result puts first.
+func (t *packTargets[T]) changedUpdates() int {
+	n := 0
+	for i := range t.potentialDeletes {
+		if !t.empty(&t.potentialDeletes[i]) {
+			n++
+		}
+	}
+	for i := range t.modified {
+		if t.written.Has(t.name(&t.modified[i])) {
+			n++
+		}
+	}
+	return n
+}
+
 // sortModified puts the modified objects being written first, by name. The untouched ones follow,
 // by held, fewest first, if held is given, and then by name.
 func (t *packTargets[T]) sortModified(held func(*T) int) {

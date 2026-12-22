@@ -52,27 +52,17 @@ func (m *policyEndpointsManager) processExistingClusterPolicyEndpoints(
 
 	targets := newClusterPolicyEndpointTargets()
 
+	// Keep only the stored rules that are still desired, as is or merged; see purgeRules.
+	keptIngress := purgeRules(existingCPEs, cpeName,
+		func(cpe *policyinfo.ClusterPolicyEndpoint) []policyinfo.ClusterEndpointInfo { return cpe.Spec.Ingress },
+		m.getClusterEndpointInfoKey, ingressEndpointsMap, newClusterEndpointInfoMatcher)
+	keptEgress := purgeRules(existingCPEs, cpeName,
+		func(cpe *policyinfo.ClusterPolicyEndpoint) []policyinfo.ClusterEndpointInfo { return cpe.Spec.Egress },
+		m.getClusterEndpointInfoKey, egressEndpointsMap, newClusterEndpointInfoMatcher)
+
 	// Process existing CPEs (following the same logic as regular PE processing)
 	for i := range existingCPEs {
-		// Filter ingress rules - keep only those that exist in the new rules
-		ingEndpointList := make([]policyinfo.ClusterEndpointInfo, 0, len(existingCPEs[i].Spec.Ingress))
-		for _, ingRule := range existingCPEs[i].Spec.Ingress {
-			ruleKey := m.getClusterEndpointInfoKey(ingRule)
-			if _, exists := ingressEndpointsMap[ruleKey]; exists {
-				ingEndpointList = append(ingEndpointList, ingRule)
-				delete(ingressEndpointsMap, ruleKey)
-			}
-		}
-
-		// Filter egress rules - keep only those that exist in the new rules
-		egEndpointList := make([]policyinfo.ClusterEndpointInfo, 0, len(existingCPEs[i].Spec.Egress))
-		for _, egRule := range existingCPEs[i].Spec.Egress {
-			ruleKey := m.getClusterEndpointInfoKey(egRule)
-			if _, exists := egressEndpointsMap[ruleKey]; exists {
-				egEndpointList = append(egEndpointList, egRule)
-				delete(egressEndpointsMap, ruleKey)
-			}
-		}
+		ingEndpointList, egEndpointList := keptIngress[i], keptEgress[i]
 
 		// Filter pod selector endpoints - keep only those that exist in the new endpoints
 		podSelectorEndpointList := make([]policyinfo.PodEndpoint, 0, len(existingCPEs[i].Spec.PodSelectorEndpoints))

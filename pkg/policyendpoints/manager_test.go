@@ -2054,10 +2054,9 @@ func (stubGroupsResolver) ResolvePodPorts(corev1.Pod, []networking.NetworkPolicy
 	return nil
 }
 
-// Reconcile issues its writes one at a time, and a node can apply the policy between any two. These
-// cases move part of a merged entry for a peer allowed on 80 and 443 to another object, and check
-// after every API call that the peer is still allowed on both. Each depends on a different ordering:
-// refilled objects patched before shrinking ones, creates before updates, and deletes last.
+// The policy drops 8080 from a peer stored merged as 80, 443 and 8080, so 80 and 443 are placed
+// again. After every API call the peer must still be allowed on both. Each case depends on one
+// ordering: refilled before shrinking, creates before updates, deletes last.
 func TestReconcile_KeepsAMovedPortAllowedAfterEveryWrite(t *testing.T) {
 	ports := func(ps ...int32) []policyinfo.Port {
 		var out []policyinfo.Port
@@ -2067,9 +2066,10 @@ func TestReconcile_KeepsAMovedPortAllowedAfterEveryWrite(t *testing.T) {
 		return out
 	}
 	unchanged := policyinfo.EndpointInfo{CIDR: "10.9.0.2", Ports: ports(80)}
-	merged := policyinfo.EndpointInfo{CIDR: "10.9.0.1", Ports: ports(80, 443)}
+	merged := policyinfo.EndpointInfo{CIDR: "10.9.0.1", Ports: ports(80, 443, 8080)}
 	obsolete := policyinfo.EndpointInfo{CIDR: "10.9.0.9", Ports: ports(80)}
 	desired := []policyinfo.EndpointInfo{unchanged, {CIDR: "10.9.0.1", Ports: ports(80)}, {CIDR: "10.9.0.1", Ports: ports(443)}}
+	want := []string{"TCP/443/nil", "TCP/80/nil"}
 
 	for _, tc := range []struct {
 		name      string
@@ -2106,7 +2106,8 @@ func TestReconcile_KeepsAMovedPortAllowedAfterEveryWrite(t *testing.T) {
 				for _, pe := range store {
 					stored = append(stored, pe.Spec.Ingress...)
 				}
-				assert.Equal(t, []string{"TCP/443/nil", "TCP/80/nil"}, peerSet(stored)["10.9.0.1"], "after %s", call)
+				// 8080 may still be allowed until the object holding the old entry is written.
+				assert.Subset(t, peerSet(stored)["10.9.0.1"], want, "after %s", call)
 			}
 
 			mockClient.EXPECT().List(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
@@ -2155,6 +2156,11 @@ func TestReconcile_KeepsAMovedPortAllowedAfterEveryWrite(t *testing.T) {
 
 			assert.NoError(t, m.Reconcile(context.Background(), writeTestNP))
 			assert.Equal(t, tc.wantCalls, calls)
+			var stored []policyinfo.EndpointInfo
+			for _, pe := range store {
+				stored = append(stored, pe.Spec.Ingress...)
+			}
+			assert.Equal(t, want, peerSet(stored)["10.9.0.1"], "8080 is gone once every write is done")
 		})
 	}
 }
