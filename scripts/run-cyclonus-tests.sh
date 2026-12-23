@@ -12,6 +12,7 @@
 # DISABLE_CP_NETWORK_POLICY_CONTROLLER: Optional, defaults to false. Set to true when the controller under test runs on
 #   the dataplane (deploy-controller-on-dataplane.sh); the run then fails unless the dataplane controller is the leader
 # TEST_IMAGE_REGISTRY: Optional, registry mirroring the cyclonus and agnhost images, defaults to the upstream images
+# RUN_POLICY_MOVES_TEST: Optional, runs test/e2e/policymoves after cyclonus; defaults to DISABLE_CP_NETWORK_POLICY_CONTROLLER
 
 set -euoE pipefail
 DIR=$(cd "$(dirname "$0")"; pwd)
@@ -28,6 +29,7 @@ source ${DIR}/lib/tests.sh
 : "${K8S_VERSION:=""}"
 : "${DISABLE_CP_NETWORK_POLICY_CONTROLLER="false"}"
 : "${TEST_IMAGE_REGISTRY:=""}"
+: "${RUN_POLICY_MOVES_TEST:=$DISABLE_CP_NETWORK_POLICY_CONTROLLER}"
 : "${KUBECONFIG:="$HOME/.kube/config"}"
 export KUBECONFIG
 
@@ -70,6 +72,11 @@ else
 fi
 
 run_cyclonus_tests
+
+if [[ $RUN_POLICY_MOVES_TEST == "true" ]]; then
+    echo "Running the target group moves suite"
+    (cd ${DIR}/.. && go test -tags e2e -timeout 90m -v ./test/e2e/policymoves/... -ginkgo.v -ginkgo.timeout=90m) || TEST_FAILED=true
+fi
 
 # Leadership could have moved back to the control plane during the run, e.g. if the configmap was reconciled
 if [[ $DISABLE_CP_NETWORK_POLICY_CONTROLLER == "true" ]]; then

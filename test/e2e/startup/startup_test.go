@@ -309,6 +309,10 @@ func describeStartupScenario(scenario string) {
 		It("resolves new pods into PolicyEndpoints while pods churn", func(ctx SpecContext) {
 			expectPodsResolvedUnderChurn(ctx)
 		})
+
+		It("writes no endpoints when a new leader reconciles every policy again", func(ctx SpecContext) {
+			expectNoWritesOnFailover(ctx)
+		})
 	})
 }
 

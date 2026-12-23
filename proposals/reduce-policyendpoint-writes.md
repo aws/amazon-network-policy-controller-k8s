@@ -9,15 +9,15 @@ Each PolicyEndpoint (PE) or ClusterPolicyEndpoint (CPE) write costs three things
 - a watch event to the node agent on every node, which recomputes the whole parent policy;
 - part of the controller's client rate limit (20 QPS, burst 100, by default).
 
-The controller issues more of these writes than it needs to. This proposal removes two causes:
+The controller issues more of these writes than it needs to. This proposal removes three causes:
 
 1. **Port order.** Named ingress ports came back from the resolver in a varying order. The key that
    matches a stored entry to a desired one depended on that order. So on a reconcile where nothing
    changed, entries stopped matching and were repacked, often into another object.
 2. **Placement.** New endpoints went into the first object with room, in random order. They should
    go into objects that are already being written.
-
-A third cause, re-merged entries, is left alone; see "Not changed".
+3. **Re-merged entries.** A peer allowed by several rules is stored as one merged entry, which
+   matches none of the rules' keys. So every reconcile purged it and placed its parts again.
 
 All three causes matter only for a policy spread over more than one object. That happens in two
 cases:
@@ -31,6 +31,8 @@ An A/B on a 700-pod cluster (see "Results") counted writes for three multi-objec
 | No-op reconciles after creation | 64–118 | 13–17 |
 | 60 pod replacements | 498–519 | 377–381 |
 | 30 cycles of adding and removing pods | 736–768 | 580–588 |
+
+The A/B predates change 3, so "This change" there covers changes 1 and 2 only.
 
 The cost is controller CPU, and it is accepted. Every key now sorts a port list that is out of
 canonical order. See "Success criteria".
@@ -63,15 +65,17 @@ No-op reconciles are common:
 
 ## Success criteria
 
-1. **No-op reconciles write nothing.** The exception is re-merged entries, which can write for a few
-   reconciles after a change.
+1. **No-op reconciles write nothing.** The exception is a reconcile right after a change, which can
+   take one more write to settle a merged entry; see change 3.
 2. **A reconcile that changes endpoints touches few new objects.** It writes the objects that lost
    an endpoint. Beyond those, each pass touches as few new objects as can hold its additions, given
    where earlier passes put theirs. This is a per-pass heuristic, not a global minimum; see
    "Changes". There are also two exceptions:
    - Objects are still created only when every existing one is full; see "Alternatives considered".
-   - Re-merged entries cost extra writes under steady churn.
-3. **What nodes enforce is unchanged, with #304 applied.** Object sizes are unchanged too.
+   - Merged entries still cost a few extra writes under steady churn; see the last row of the
+     simulation.
+3. **What nodes enforce is unchanged, with #304 applied.** Object sizes are unchanged too, except
+   for one transient write when pods move between target groups; see "Risks".
 4. **Controller CPU rises, and that is accepted.**
    - The cost is for port lists out of canonical order.
    - A no-op reconcile costs about 6% more with two such ports, and about twice as much with
@@ -111,9 +115,8 @@ object nothing else touched, which cost two writes instead of one.
 Each pass now fills candidates cheapest first:
 
 1. **Objects already being written.** These are objects that:
-   - lost some of their endpoints in the purge;
-   - received endpoints in an earlier pass; or
-   - are being restamped with a new `Spec.TargetGroup`.
+   - lost some of their endpoints in the purge; or
+   - received endpoints in an earlier pass.
 2. **Emptied objects.** These cost a write either way. One is kept if packing put anything into it,
    and deleted otherwise.
 3. **Objects this reconcile creates.**
@@ -126,9 +129,10 @@ Rules that go with this order:
   written for the other.
 - New objects are still created only when every candidate is full, as on `main`.
 - A pass with nothing to place returns early.
-- Updates keep `main`'s order: refilled emptied objects come before objects that kept some
-  endpoints. `Reconcile` writes them one at a time. So an entry the packer moves from a shrinking
-  object into a refilled one is written to its new place before it leaves the old one.
+- Updates go in a fixed order: refilled emptied objects, then objects that kept some endpoints,
+  each by name. Refilled objects came first on `main` too. `Reconcile` writes them one at a time.
+  So an entry the packer moves from a shrinking object into a refilled one is written to its new
+  place before it leaves the old one.
 
 Each pass is greedy, so the passes together can touch more objects than needed.
 - Example: two untouched PEs. A has room for two entries and no pod endpoints. B has room for one
@@ -140,21 +144,48 @@ Each pass is greedy, so the passes together can touch more objects than needed.
 The same order applies to PEs and CPEs. ANP now packs through the NetworkPolicy code, instead of a
 copy of it.
 
-## Not changed: re-merged entries
+### 3. Match merged entries when purging
 
 A peer allowed by two rules resolves to two entries, `{IP, [80]}` and `{IP, [443]}`. When both land
 in one object, the pack step merges them into `{IP, [80, 443]}`. That matches neither key, so the
-next purge drops it, and both entries are placed again.
+purge used to drop it, and both entries were placed again.
 
 - **On `main`.** The entries usually land together in another random object and merge again. So the
   merged entry keeps moving.
-- **With change 2.** The object that lost the entry is tried first. Within a few reconciles each
-  peer's entries settle, merged in place or split across objects. After that, no-op reconciles stop
-  writing.
-- **Under steady churn.** New peers' entries keep merging. Both builds stay well above the lower
-  bound.
+- **With change 2 alone.** The object that lost the entry is tried first. With two rules per peer,
+  each peer's entries settle within a few reconciles, merged in place or split across objects.
+  - With three or more, they need not settle. Two objects of three cannot hold a peer's three
+    entries without merging two of them. Whatever the purge drops then lands and merges somewhere
+    new, so no-op reconciles keep writing.
+  - Sorting the keys alone turns this into a cycle of two states.
 
-A follow-up can fix this; see "Follow-ups".
+**Change:** the purge (`purgeRules`, `pkg/policyendpoints/merged_entries.go`) now runs two passes
+per rule field, for PEs and CPEs:
+1. **By key, across every object.** This is the old match. A stored entry that is a rule's exact form
+   keeps the rule, so a merged entry elsewhere cannot take it.
+2. **Merged entries, objects in name order.** For each stored entry left over, take the unmatched
+   desired entries with the same combine key whose ports the stored entry covers. The combine key is
+   the one the pack step merges by: address and excepts, and for CPEs the action. If merging those
+   entries gives back the stored entry exactly, keep the stored entry and take them out of the
+   entries still to place. Otherwise drop it as before.
+
+Ports compare the way the merge dedupes them, where a missing protocol is TCP. Every port covers
+everything, but specific ports never cover an every-port entry.
+
+**Enforcement.** A kept entry allows exactly the union of the entries it stands for, so what nodes
+enforce does not change. An entry that allows a port no desired entry asks for is dropped, as
+before.
+
+**Remaining writes.**
+- Merged entries that overlap, for example `{IP, [80, 81, 82]}` built from `[81]` and `[80, 82]`,
+  can claim a desired entry another merged entry also needs. The other is then dropped, which costs
+  one write before the placement settles.
+- A desired entry whose ports sit inside a kept entry of the same peer, such as `[82]` inside
+  `[80, 81, 82]`, counts as stored too. Placing it again would only merge it away, or cost a write.
+- Under churn, each new peer's entries are placed once and then match. On the churn row of the
+  simulation this build comes within about 0.5% of its bound, against about 70% before change 3.
+
+This depended on #304's merge fixes, because it makes any merge result stable. #304 is merged.
 
 ## Risks and compatibility
 
@@ -170,6 +201,33 @@ A follow-up can fix this; see "Follow-ups".
   - #301 depends on #304.
 - **Brief gaps.** Objects are written one at a time. So a node can briefly miss an entry that moves
   between objects. This also happens on `main`, and this change moves entries less often.
+- **Returning to one target group.** The node agent applies a grouped object only to the pods that
+  some object of its group lists.
+  - `main` restamps the old groups' objects in place. Restamping the object that lists a pod takes
+    the pod out of its group. The group's other objects then stop applying to it until they are
+    written too.
+  - This change packs the policy into its ungrouped objects and new ones, which are written first.
+    It deletes the grouped objects last.
+  - That costs one write per object the surviving group needs. It happens once each time a policy
+    returns to one group.
+- **A pod moving between target groups that both stay.** An edit can make a pod resolve its ports
+  like another group's pods. One update then drops it from the group it leaves, and another lists
+  it in the group it joins.
+  - On `main`, if the drop is written first, no object lists the pod until the second write. The
+    node agent then stops applying the whole policy to it, including shared rules and egress. With
+    no other policy selecting it, that means the agent's default for an unselected pod.
+  - This change writes the object a pod or rule moves into before the one it leaves (see
+    `orderMoves`); a rule move counts when the ports overlap and the new object covers the old one's
+    pods. A one-way move costs nothing extra.
+  - A cycle of moves, as when pods trade groups, is broken by first writing one object as stored
+    plus final. That costs one write and can briefly exceed `--endpoint-chunk-size`.
+  - **Known gaps**, each briefly and only between writes, and each no worse than `main`:
+    - ordering is per object, not per group, so a pod leaving or joining a group can briefly get a
+      rule another object of that group gains or drops;
+    - if every object on a cycle changes its rules, a pod joining one briefly gets its old rules;
+    - a pod that regroups while a shared rule changes can briefly lose that rule.
+
+    Closing these needs group-aware ordering with a temporary target group; see "Follow-ups".
 - **Upgrade and rollback.** There is no CRD change, and keys are in memory only. So an upgrade
   writes nothing for unchanged state, and a rollback restores `main`'s behavior.
 - **Object count.** Refilling an emptied object before an untouched one can keep more objects than
@@ -185,7 +243,7 @@ A follow-up can fix this; see "Follow-ups".
 
 - **Merge before the purge.** This makes the stored and desired forms of an entry match. But an
   entry then carries every rule's ports, so the chunk size no longer bounds object size, and CNP
-  enforcement changes. Dropped, as more risk than re-merged entries warrant.
+  enforcement changes. Dropped: change 3 makes stored entries match without either.
 - **Order candidates by name only.** Additions in a reconcile of their own then top up small holes
   in the first objects, and each batch spills into the next. That wrote about 2–3 times as much as
   `main`.
@@ -222,17 +280,22 @@ peers on a numeric port.
 | --- | --- | --- | --- | --- |
 | 50 no-op reconciles; 1000 pods, 900 peers; named ports resolving to 2 / 3 ports | 30–95 / 80–140 | 0 | 0 / 0 | 0 |
 | 100 reconciles, 1 pod replaced in each | 146–167 | 100 | 100 | 100 |
-| 100 reconciles, 10 pods replaced in each | 449–468 | 434–448 | 430–447 | 430–447 |
-| 100 rounds: remove 10 pods, then add 10 in a separate reconcile | 605–685 | 532–547 | 540–555 | 540–555 |
-| 50 rounds: scale up by 20, then down by 20 | 343–381 | 293–297 | 295–300 | 295–300 |
+| 100 reconciles, 10 pods replaced in each | 449–468 | 434–448 | 425–441 | 425–441 |
+| 100 rounds: remove 10 pods, then add 10 in a separate reconcile | 605–685 | 532–547 | 540–556 | 540–556 |
+| 50 rounds: scale up by 20, then down by 20 | 343–381 | 293–297 | 295–299 | 295–299 |
 | 1000 pods, 450 peers in two rules; no-op reconciles 51–300 | 0–346 | 0 | 0 | 0 |
-| 900 pods that are also peers of two rules; 100 rounds of removing 10, then adding 10 | 1684–1717 | 958–979 | 1643–1673 | 950–972 |
+| 900 pods that are also peers of two rules; 100 rounds of removing 10, then adding 10 | 1684–1717 | 958–979 | 903–922 | 901–917 |
 
-The last row is re-merged entries under churn. There, both builds stay about 70% above their bound.
+The last row is merged entries under churn. `main` stays about 70% above its bound. Before change 3
+this change did too, at 1643–1673 against 950–972. With it, this change comes within about 0.5%.
+
+The "This change" column is from one run with all three changes. Rows other than the last moved by a
+few writes from the run before change 3, which is within run-to-run variation.
 
 ### Real API server
 
-The A/B ran on kind with kwok, at `567ed7a` against `main` at `37a2470`.
+The A/B ran on kind with kwok, at `567ed7a` against `main` at `37a2470`. That predates change 3, and
+the A/B has not been re-run since. Change 3 would mostly affect the "two rules" policy.
 - **Cluster.** 700 pods, with two interleaved runs per build.
 - **Policies.** Three policies select all the pods, and allow ingress from the same pods. Each spans
   4 to 8 PEs.
@@ -281,6 +344,9 @@ Apple M3 Pro with one CPU.
 - **Past 8 ports.** Each key also copies the list to the heap. With twelve ports, that is 10,000
   more allocations (+6%) and 3.7 MiB more (+53%).
 - **Allocations otherwise** match `main`.
+- **Change 3.** On the same benchmark it adds about 3% (geomean, 5 runs each, not interleaved), with
+  the same allocations. The benchmark stores no merged entries, so the merged-entry pass never runs
+  there; it costs more only for objects that hold merged entries.
 
 ### Startup scale test
 
@@ -297,7 +363,8 @@ The `baseline` scenario is bound by the 20 QPS limit, so this is a smoke test.
 
 - **Write-count tests** (`write_amplification_test.go`) run repeated reconciles against an in-memory
   store. The store returns objects in a new order each time, and named ports come shuffled.
-  - 10 of the 12 tests fail on `main`.
+  - 17 of the 18 tests fail on `main`. The other checks the order of updates, which `main` already
+    gets right. Tests whose result could come from list order run over several store orders.
   - Most also check that the stored objects carry exactly the desired peers and pods.
   - They cover:
     - no-op reconciles with reordered named ports (NP, ANP, CNP);
@@ -306,18 +373,27 @@ The `baseline` scenario is bound by the 20 QPS limit, so this is a smoke test.
     - refilling emptied objects;
     - a pod that is both selected and a peer;
     - the carry across passes;
-    - regrouping;
-    - keeping emptied objects by what they hold.
+    - returning to one target group (NP, CNP);
+    - target group changes, checked after every single write against a model of the node agent
+      (NP, ANP, CNP), including pods and rules that move between objects;
+    - what moves between groups cost in writes;
+    - no-op reconciles over random peers whose rules overlap;
+    - no-op reconciles where each peer is allowed by three rules, so merged entries cannot be
+      avoided (NP and CNP, ingress and egress, and ANP ingress);
+    - writing refilled objects before ones that shrink, after every single write.
 - **Unit tests** cover:
   - the order-insensitive keys;
   - the sorted `dedupPorts`;
   - allocation counts;
-  - an empty pass.
+  - an empty pass;
+  - the order of updates;
+  - which merged entries the purge keeps (`merged_entries_test.go`), including the ones it must
+    drop because they allow a port no rule asks for.
+  - a pod trade through `Reconcile`, against a fake API server that checks `resourceVersion`.
 - **Fuzzing.** `FuzzGetEndpointInfoKeyMatchesFmt` checks the key encoder against a plain `fmt`
   version.
 - **Reproducing the results.** `TestWriteSimulation` and the benchmarks reproduce the results.
   - For `main`'s numbers, copy them and `write_amplification_test.go` onto `main`.
-  - The twelve-port rows need two extra cases in `BenchmarkComputePolicyEndpoints_NoOp`.
 
 ## Out of scope
 
@@ -326,16 +402,11 @@ The `baseline` scenario is bound by the 20 QPS limit, so this is a smoke test.
 - **One write per referencing policy.** A pod that is a peer in P policies costs P writes per change.
   Fixing that needs a shared address-set object, plus node agent support.
 - **Regrouping.** When a pod's named port resolves differently, the policy can split into new target
-  groups, which repacks the whole policy. This costs the same on both builds.
+  groups, which repacks the whole policy. A split costs the same on both builds. A return to one
+  group costs more on this change; see "Risks".
 
 ## Follow-ups
 
-- **Match merged entries when purging.** This removes re-merged entries.
-  - When a stored entry's key misses, merge the desired entries with the same `getCombineKey`. If
-    that gives the stored entry, keep it.
-  - A prototype for NP ingress took the two-rule case to zero writes.
-  - It must wait until the merge bugs are fixed, starting with #304, because it makes any merge
-    result stable.
 - **Stop merging.**
   - The node agent already unions entries for the same address across PEs, since at least v1.0.8.
   - Single-object policies would grow.
@@ -353,6 +424,10 @@ The `baseline` scenario is bound by the 20 QPS limit, so this is a smoke test.
     Whichever is written first briefly removes one of the two entries.
   - Covering swaps needs an intermediate write that keeps both old entries until both destinations
     have them.
+
+- **Group-aware write ordering.** Order writes by target group, and break cycles through a temporary
+  target group holding the moving pods with their old rules, so no write ever allows what neither
+  side allows.
 
 ## Bugs found, to fix separately
 
