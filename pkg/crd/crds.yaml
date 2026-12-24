@@ -130,7 +130,7 @@ spec:
                                 and\n\t    \"latest.blog.kubernetes.io\" match, however
                                 \"kubernetes.io\", and\n\t    \"wikipedia.org\" do
                                 not."
-                              pattern: ^(\*\.)?([a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
+                              pattern: ^(\*\.)?([a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
                               type: string
                             minItems: 1
                             type: array
@@ -762,7 +762,7 @@ spec:
                                 and\n\t    \"latest.blog.kubernetes.io\" match, however
                                 \"kubernetes.io\", and\n\t    \"wikipedia.org\" do
                                 not."
-                              pattern: ^(\*\.)?([a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
+                              pattern: ^(\*\.)?([a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
                               type: string
                             maxItems: 25
                             minItems: 1
@@ -1528,7 +1528,7 @@ spec:
                       type: string
                     domainName:
                       description: DomainName is the FQDN for the endpoint (egress-only)
-                      pattern: ^(\*\.)?([a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
+                      pattern: ^(\*\.)?([a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
                       type: string
                     ports:
                       description: Ports is the list of ports
@@ -1577,7 +1577,7 @@ spec:
                       type: string
                     domainName:
                       description: DomainName is the FQDN for the endpoint (egress-only)
-                      pattern: ^(\*\.)?([a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
+                      pattern: ^(\*\.)?([a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
                       type: string
                     ports:
                       description: Ports is the list of ports
@@ -1805,6 +1805,18 @@ spec:
                     - podSelector
                     type: object
                 type: object
+              targetGroup:
+                description: |-
+                  TargetGroup identifies the resolved-port group this ClusterPolicyEndpoint belongs to. Named
+                  ports resolve per pod, so when the subject pods disagree the controller emits one set of
+                  ClusterPolicyEndpoints per port set and applies each only to its own group's pods. A group
+                  spans namespaces, since the policy is cluster-scoped.
+
+                  Empty means ungrouped and applies to every subject pod of the parent policy, which is what
+                  agents did before this field existed. The value is an opaque short hash compared only for
+                  equality.
+                maxLength: 63
+                type: string
               tier:
                 description: Tier from the CNP
                 enum:
@@ -1881,7 +1893,7 @@ spec:
                       description: |-
                         DomainName is the FQDN for the endpoint (mutually exclusive with CIDR, egress-only)
                         Note: This field should only be used in egress rules, not ingress
-                      pattern: ^(\*\.)?([a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
+                      pattern: ^(\*\.)?([a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
                       type: string
                     except:
                       description: Except is the exceptions to the CIDR ranges mentioned
@@ -1929,7 +1941,7 @@ spec:
                       description: |-
                         DomainName is the FQDN for the endpoint (mutually exclusive with CIDR, egress-only)
                         Note: This field should only be used in egress rules, not ingress
-                      pattern: ^(\*\.)?([a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
+                      pattern: ^(\*\.)?([a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
                       type: string
                     except:
                       description: Except is the exceptions to the CIDR ranges mentioned
@@ -2063,6 +2075,18 @@ spec:
                 - name
                 - namespace
                 type: object
+              targetGroup:
+                description: |-
+                  TargetGroup identifies the resolved-port group this PolicyEndpoint belongs to. Named ports
+                  resolve per pod, so when the selected pods disagree the controller emits one set of
+                  PolicyEndpoints per port set and applies each only to its own group's pods.
+
+                  Empty means ungrouped and applies to every pod of the parent policy, which is what agents
+                  did before this field existed. The value is an opaque short hash, compared only for
+                  equality; the length bound is the DNS label limit, which is headroom rather than a
+                  requirement.
+                maxLength: 63
+                type: string
             required:
             - policyRef
             type: object

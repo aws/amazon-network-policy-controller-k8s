@@ -61,7 +61,7 @@ spec:
                       type: string
                     domainName:
                       description: DomainName is the FQDN for the endpoint (egress-only)
-                      pattern: ^(\*\.)?([a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
+                      pattern: ^(\*\.)?([a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
                       type: string
                     ports:
                       description: Ports is the list of ports
@@ -110,7 +110,7 @@ spec:
                       type: string
                     domainName:
                       description: DomainName is the FQDN for the endpoint (egress-only)
-                      pattern: ^(\*\.)?([a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
+                      pattern: ^(\*\.)?([a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([-a-zA-Z0-9_]*[a-zA-Z0-9])?\.?$
                       type: string
                     ports:
                       description: Ports is the list of ports
@@ -338,6 +338,18 @@ spec:
                     - podSelector
                     type: object
                 type: object
+              targetGroup:
+                description: |-
+                  TargetGroup identifies the resolved-port group this ClusterPolicyEndpoint belongs to. Named
+                  ports resolve per pod, so when the subject pods disagree the controller emits one set of
+                  ClusterPolicyEndpoints per port set and applies each only to its own group's pods. A group
+                  spans namespaces, since the policy is cluster-scoped.
+
+                  Empty means ungrouped and applies to every subject pod of the parent policy, which is what
+                  agents did before this field existed. The value is an opaque short hash compared only for
+                  equality.
+                maxLength: 63
+                type: string
               tier:
                 description: Tier from the CNP
                 enum:

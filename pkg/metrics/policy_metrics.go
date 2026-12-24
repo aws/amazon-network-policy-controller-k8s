@@ -2,12 +2,14 @@ package metrics
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/aws/amazon-network-policy-controller-k8s/api/v1alpha1"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	networking "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
@@ -43,10 +45,79 @@ var (
 			Help: "Indicates if advanced network policies (ANP or CNP) are in use (1 if enabled, 0 if disabled)",
 		},
 	)
+
+	SplitPolicyCount = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "network_policy_split_policies_total",
+			Help: "Number of policies of any type whose selected pods resolve a named port differently, so they are split into more than one PolicyEndpoint or ClusterPolicyEndpoint target group",
+		},
+	)
+
+	MaxPolicyTargetGroups = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "network_policy_target_groups_max",
+			Help: "Largest number of target groups any single policy of any type is split into, 0 when none are split",
+		},
+	)
 )
 
+// splitPolicyKey identifies one policy across all three types. The type is part of the key
+// because the name alone is not unique: an ANP and a NetworkPolicy can share a namespace and
+// name, and a cluster-scoped CNP has no namespace at all.
+type splitPolicyKey struct {
+	policyType string
+	policy     types.NamespacedName
+}
+
+// splitPolicies is the group count of every policy currently split, keyed by policy. The two
+// gauges above are a population, not a rate, so they are recomputed from this rather than
+// incremented: a reconcile reports a policy's whole count each time, including when it drops
+// back to one group.
+var splitPolicies = struct {
+	sync.Mutex
+	counts map[splitPolicyKey]int
+}{counts: map[splitPolicyKey]int{}}
+
 func init() {
-	metrics.Registry.MustRegister(PolicyReconciliations, PolicyReconcileLatency, PolicyObjectCount, AdvancedNetworkPolicyEnabled)
+	metrics.Registry.MustRegister(PolicyReconciliations, PolicyReconcileLatency, PolicyObjectCount,
+		AdvancedNetworkPolicyEnabled, SplitPolicyCount, MaxPolicyTargetGroups)
+}
+
+// SetPolicyTargetGroups records how many target groups a policy resolved into. A count of one or
+// zero means the policy is not split, which is the common case and the only case before named
+// ports resolve differently across a policy's pods. policyType is one of the values the other
+// policy metrics label with: NetworkPolicy, ApplicationNetworkPolicy or ClusterNetworkPolicy.
+func SetPolicyTargetGroups(policyType string, policy types.NamespacedName, groups int) {
+	splitPolicies.Lock()
+	defer splitPolicies.Unlock()
+
+	key := splitPolicyKey{policyType: policyType, policy: policy}
+	if groups > 1 {
+		splitPolicies.counts[key] = groups
+	} else {
+		delete(splitPolicies.counts, key)
+	}
+	refreshSplitPolicyGaugesLocked()
+}
+
+// ForgetPolicyTargetGroups drops a deleted policy, so its groups stop counting toward the gauges.
+func ForgetPolicyTargetGroups(policyType string, policy types.NamespacedName) {
+	splitPolicies.Lock()
+	defer splitPolicies.Unlock()
+
+	delete(splitPolicies.counts, splitPolicyKey{policyType: policyType, policy: policy})
+	refreshSplitPolicyGaugesLocked()
+}
+
+func refreshSplitPolicyGaugesLocked() {
+	max := 0
+	for _, groups := range splitPolicies.counts {
+		if groups > max {
+			max = groups
+		}
+	}
+	SplitPolicyCount.Set(float64(len(splitPolicies.counts)))
+	MaxPolicyTargetGroups.Set(float64(max))
 }
 
 func RecordPolicyReconcileLatency(policyType string, duration time.Duration) {

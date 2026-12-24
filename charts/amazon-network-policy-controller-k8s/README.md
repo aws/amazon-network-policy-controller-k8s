@@ -25,11 +25,13 @@ The following table lists the configurable parameters for this chart and their d
 | fullnameOverride             | Override the fullname of the chart                            | amazon-network-policy-controller-k8s                    |
 | nameOverride                 | override for the name of the Helm Chart                       | amazon-network-policy-controller-k8s                    |
 | image.repository             | ECR repository to use. Should match your cluster              | public.ecr.aws/eks/amazon-network-policy-controller-k8s |
-| image.tag                    | Image tag                                                     | v1.0.4                                                  |
+| image.tag                    | Image tag                                                     | v1.1.13-eksbuild.9                                      |
 | enableConfigMapCheck         | Enable configmap check to enable/disable controller in Control Plane | false                                            |
 | endpointChunkSize            | Number of endpoints to include in a single policy endpoints resource | 1000                                             |
 | maxConcurrentReconciles      | Maximum number of concurrent reconcile loops                  | 3                                                       |
 | podUpdateBatchPeriodDuration | Duration between batch updates of pods in seconds             | 1                                                       |
+| kubeAPIQPS                   | Maximum queries per second to the Kubernetes API server       | 20                                                      |
+| kubeAPIBurst                 | Maximum burst of queries to the Kubernetes API server         | 100                                                     |
 | livenessProbe                | Liveness Probe configuration for controller                   | see `values.yaml`                                       |
 | readinessProbe               | Readiness Probe configuration for controller                  | see `values.yaml`                                       |
 

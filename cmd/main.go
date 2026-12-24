@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"time"
@@ -155,7 +156,7 @@ func main() {
 		setupLog.Error(err, "unable to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	if err := mgr.AddReadyzCheck("readyz", cacheReadyzChecker(mgr.GetCache().WaitForCacheSync)); err != nil {
 		setupLog.Error(err, "unable to set up ready check")
 		os.Exit(1)
 	}
@@ -201,6 +202,22 @@ func main() {
 	}
 	setupLog.Info("controller manager stopped")
 
+}
+
+// cacheReadyzChecker returns a readyz checker that reports ready only after all informer
+// caches have synced. The wait is bounded at 500ms so probers see a prompt HTTP 500 with
+// body "informer cache not synced" instead of a context-deadline-exceeded from the caller
+// giving up first. /healthz is intentionally left as healthz.Ping so a liveness failure
+// does not trigger a restart during the cache sync window.
+func cacheReadyzChecker(waitForSync func(context.Context) bool) healthz.Checker {
+	return func(req *http.Request) error {
+		ctx, cancel := context.WithTimeout(req.Context(), 500*time.Millisecond)
+		defer cancel()
+		if waitForSync(ctx) {
+			return nil
+		}
+		return fmt.Errorf("informer cache not synced")
+	}
 }
 
 // loadControllerConfig loads the controller configuration
