@@ -32,6 +32,7 @@ jobs:
       - name: Run code checks
         run: |
           make prepare-embed
+          make verify-crd-sync
           make check-format
           make vet
       - name: Build

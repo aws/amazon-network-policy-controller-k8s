@@ -121,6 +121,11 @@ prepare-embed: ## Prepare files for go:embed.
 	line=$$(grep -n '^  name: policyendpoints.networking.k8s.aws$$' pkg/crd/crds.yaml | cut -d: -f1); \
 	sed -i.bak "$$((line-1))s/v0\.17\.0/v0.11.3/" pkg/crd/crds.yaml && rm -f pkg/crd/crds.yaml.bak
 
+.PHONY: verify-crd-sync
+verify-crd-sync: ## Fail if the Helm chart or kustomization CRDs drift from config/crd/bases.
+	@cat config/crd/bases/*.yaml | cmp -s - charts/amazon-network-policy-controller-k8s/crds/crds.yaml || { echo "charts/amazon-network-policy-controller-k8s/crds/crds.yaml is out of sync with config/crd/bases/*.yaml"; exit 1; }
+	@for f in config/crd/bases/*.yaml; do grep -q "bases/$$(basename $$f)" config/crd/kustomization.yaml || { echo "config/crd/kustomization.yaml is missing bases/$$(basename $$f)"; exit 1; }; done
+
 
 .PHONY: build
 build: prepare-embed manifests generate fmt vet ## Build controller binary.
