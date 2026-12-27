@@ -117,13 +117,17 @@ test: manifests generate fmt vet envtest prepare-embed ## Run tests.
 # sed -i.bak (suffix attached) is the in-place form both GNU and BSD/macOS sed accept.
 .PHONY: prepare-embed
 prepare-embed: ## Prepare files for go:embed.
-	cat config/crd/bases/*.yaml > pkg/crd/crds.yaml
+	LC_ALL=C cat config/crd/bases/*.yaml > pkg/crd/crds.yaml
 	line=$$(grep -n '^  name: policyendpoints.networking.k8s.aws$$' pkg/crd/crds.yaml | cut -d: -f1); \
 	sed -i.bak "$$((line-1))s/v0\.17\.0/v0.11.3/" pkg/crd/crds.yaml && rm -f pkg/crd/crds.yaml.bak
 
+.PHONY: sync-helm-crds
+sync-helm-crds: prepare-embed ## Sync the Helm chart CRDs with the embedded CRDs.
+	cp pkg/crd/crds.yaml charts/amazon-network-policy-controller-k8s/crds/crds.yaml
+
 .PHONY: verify-crd-sync
-verify-crd-sync: ## Fail if the Helm chart or kustomization CRDs drift from config/crd/bases.
-	@cat config/crd/bases/*.yaml | cmp -s - charts/amazon-network-policy-controller-k8s/crds/crds.yaml || { echo "charts/amazon-network-policy-controller-k8s/crds/crds.yaml is out of sync with config/crd/bases/*.yaml"; exit 1; }
+verify-crd-sync: ## Fail if the Helm chart or kustomization CRDs drift from the embedded CRDs.
+	@cmp -s pkg/crd/crds.yaml charts/amazon-network-policy-controller-k8s/crds/crds.yaml || { echo "charts/amazon-network-policy-controller-k8s/crds/crds.yaml is out of sync with pkg/crd/crds.yaml (run 'make sync-helm-crds')"; exit 1; }
 	@for f in config/crd/bases/*.yaml; do grep -q "bases/$$(basename $$f)" config/crd/kustomization.yaml || { echo "config/crd/kustomization.yaml is missing bases/$$(basename $$f)"; exit 1; }; done
 
 
